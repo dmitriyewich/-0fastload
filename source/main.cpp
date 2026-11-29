@@ -71,9 +71,6 @@ bool g_portableCalled;
 bool g_sampStartupFadePending;
 unsigned g_sampApplied;
 
-enum class StartupSaveFade { Inactive, AwaitingWorld, AwaitingSave };
-StartupSaveFade g_startupSaveFade;
-
 constexpr Patch kSampPatches[] = {
     Bytes(0x747FB0, {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 0, 0, 0, 0},
                     {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 1, 0, 0, 0}),
@@ -369,12 +366,11 @@ void InstallSampStartupFade() {
 }
 
 void __cdecl RestartFromSaveSP() {
-    const bool startup = g_startupSaveFade == StartupSaveFade::AwaitingSave;
-    g_startupSaveFade = StartupSaveFade::Inactive;
-    g_originalRestartFromSave();
-    if (!startup || fastload_sp::IsSampNow()) return;
-
     auto& clockPending = GameValue<unsigned char>(kSaveFadeClockPending);
+    const bool hadPendingClock = clockPending != 0;
+    g_originalRestartFromSave();
+    if (hadPendingClock || g_sampLaunch || fastload_sp::IsSampNow()) return;
+
     auto& fadePending = GameValue<unsigned char>(kSaveFadePending);
     auto& duration = GameValue<float>(kCameraFadeDuration);
     // A successful load arms the hold and requests immediate black. A script may change that request.
@@ -389,22 +385,21 @@ void __cdecl RestartFromSaveSP() {
     clockPending = 0;
     fadePending = 0;
     auto* camera = reinterpret_cast<void*>(kCamera);
-    // Start the stock reveal after streaming. Its duration also configures the music envelope.
+    // Keep the stock music envelope and reveal the loaded world on the next frame.
     reinterpret_cast<CameraFadeFn>(kCameraFade)(camera, 3.0f, 1);
     duration = 0.0f;
     reinterpret_cast<void (__thiscall*)(void*)>(processFade)(camera);
     reinterpret_cast<void (__thiscall*)(void*)>(processMusicFade)(camera);
 }
 
-void InstallStartupSaveFade() {
-    if (!ImageMemory(fastload_sp::kMenuManager + fastload_sp::kLoading, 1, kImageBase, Access::Read)
-        || !ImageMemory(kSaveFadeClockPending, 2, kImageBase, Access::Write)
+void InstallSaveFadeSP() {
+    if (!ImageMemory(kSaveFadeClockPending, 2, kImageBase, Access::Write)
         || !ImageMemory(kCameraFadeDuration, sizeof(float), kImageBase, Access::Write)
         || !ImageMemory(kCameraFadeDirection, sizeof(std::uint16_t), kImageBase, Access::Read)) return;
 
     Patch patch{};
-    if (Call(patch, 0x748E09, 0x53C680, reinterpret_cast<std::uintptr_t>(&RestartFromSaveSP), g_originalRestartFromSave)
-        && Apply(&patch, 1)) g_startupSaveFade = StartupSaveFade::AwaitingWorld;
+    if (Call(patch, 0x748E09, 0x53C680, reinterpret_cast<std::uintptr_t>(&RestartFromSaveSP), g_originalRestartFromSave))
+        (void)Apply(&patch, 1);
 }
 
 void __fastcall PostLoading(void* audio, void*) {
@@ -413,10 +408,6 @@ void __fastcall PostLoading(void* audio, void*) {
     g_coldStartup = false;
     if (g_sampApplied) RestoreSampPatches();
     if (g_sampLaunch) InstallSampStartupFade();
-    if (g_startupSaveFade == StartupSaveFade::AwaitingWorld) {
-        const bool loadingSave = !g_sampLaunch && fastload_sp::Menu()[fastload_sp::kLoading];
-        g_startupSaveFade = loadingSave ? StartupSaveFade::AwaitingSave : StartupSaveFade::Inactive;
-    }
 }
 
 bool InstallCommonPatches() {
@@ -483,7 +474,7 @@ void Init(HMODULE self) {
     if (g_commonInstalled) InstallStartupWindowPatch();
     if (!g_sampLaunch) {
         InstallSinglePlayerPatches();
-        if (g_commonInstalled) InstallStartupSaveFade();
+        if (g_commonInstalled) InstallSaveFadeSP();
     }
 }
 
