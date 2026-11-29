@@ -130,6 +130,6 @@ inline bool HasSampArguments(const wchar_t* commandLine) {
 }
 
 inline bool SampModuleLoaded() { return GetModuleHandleW(L"samp.dll") != nullptr; }
-inline bool LooksLikeSamp() { return SampModuleLoaded() || HasSampArguments(GetCommandLineW()); }
+inline bool LooksLikeSamp() { return HasSampArguments(GetCommandLineW()) || SampModuleLoaded(); }
 
 }  // namespace fastload_launch

@@ -323,12 +323,14 @@ constexpr std::uintptr_t kCameraFadeDuration = kCamera + 0xC04;
 constexpr std::uintptr_t kCameraFadeDirection = kCamera + 0xC30;
 constexpr std::uintptr_t kCameraFade = 0x50AC20;
 
-constexpr std::uintptr_t kSampStartupFadeScript = 0xA55FE2;
+constexpr std::uintptr_t kSampStartupWait = 0xA55FE2;
+constexpr std::uintptr_t kSampStartupWaitOperand = kSampStartupWait + 3;
+constexpr std::uintptr_t kSampStartupFade = 0xA55FE7;
 constexpr std::uintptr_t kSampStartupFadeNextOpcode = 0xA55FEE;
 // SA-MP MAIN: WAIT 500, DO_FADE 1000 1, GOTO 0xC6A2.
+constexpr unsigned char kSampStartupWaitCommand[] = {0x01, 0x00, 0x05, 0xF4, 0x01};
 constexpr unsigned char kSampStartupFadeSequence[] = {
-    0x01, 0x00, 0x05, 0xF4, 0x01, 0x6A, 0x01, 0x05, 0xE8, 0x03,
-    0x04, 0x01, 0x02, 0x00, 0x01, 0xA2, 0xC6, 0x00, 0x00,
+    0x6A, 0x01, 0x05, 0xE8, 0x03, 0x04, 0x01, 0x02, 0x00, 0x01, 0xA2, 0xC6, 0x00, 0x00,
 };
 
 void __fastcall FadeFromScript(void* camera, std::uintptr_t nextOpcode, float seconds, short direction) {
@@ -339,7 +341,7 @@ void __fastcall FadeFromScript(void* camera, std::uintptr_t nextOpcode, float se
     g_sampStartupFadePending = false;
     auto& duration = GameValue<float>(kCameraFadeDuration);
     if (duration == seconds && GameValue<std::uint16_t>(kCameraFadeDirection) == 1
-        && Equal(kSampStartupFadeScript, kSampStartupFadeSequence, sizeof(kSampStartupFadeSequence)))
+        && Equal(kSampStartupFade, kSampStartupFadeSequence, sizeof(kSampStartupFadeSequence)))
         duration = 0.0f;
 }
 
@@ -353,16 +355,23 @@ __declspec(naked) void ScriptFadeWithOpcode() {
 
 void InstallSampStartupFade() {
     constexpr unsigned char cameraArgument[] = {0xB9, 0x28, 0xF0, 0xB6, 0x00, 0xD9, 0x1C, 0x24};
-    if (!ImageMemory(kSampStartupFadeScript, sizeof(kSampStartupFadeSequence), kImageBase, Access::Read)
-        || !Equal(kSampStartupFadeScript, kSampStartupFadeSequence, sizeof(kSampStartupFadeSequence))
+    constexpr auto scriptLength = sizeof(kSampStartupWaitCommand) + sizeof(kSampStartupFadeSequence);
+    if (!ImageMemory(kSampStartupWait, scriptLength, kImageBase, Access::Read)
+        || !Equal(kSampStartupWait, kSampStartupWaitCommand, sizeof(kSampStartupWaitCommand))
+        || !Equal(kSampStartupFade, kSampStartupFadeSequence, sizeof(kSampStartupFadeSequence))
         || !ImageMemory(0x47C7E3, sizeof(cameraArgument), kImageBase, Access::Code)
         || !Equal(0x47C7E3, cameraArgument, sizeof(cameraArgument))
         || !ImageMemory(kCameraFadeDuration, sizeof(float), kImageBase, Access::Write)
         || !ImageMemory(kCameraFadeDirection, sizeof(std::uint16_t), kImageBase, Access::Read)) return;
 
     Patch patch{};
-    if (Call(patch, 0x47C7EB, kCameraFade, reinterpret_cast<std::uintptr_t>(&ScriptFadeWithOpcode), g_originalScriptFade))
-        g_sampStartupFadePending = Apply(&patch, 1);
+    if (!Call(patch, 0x47C7EB, kCameraFade, reinterpret_cast<std::uintptr_t>(&ScriptFadeWithOpcode), g_originalScriptFade)
+        || !Apply(&patch, 1)) return;
+
+    g_sampStartupFadePending = true;
+    // WAIT 0 still yields to the game loop after the startup camera is set.
+    if (ImageMemory(kSampStartupWaitOperand, 2, kImageBase, Access::Write))
+        memset(reinterpret_cast<void*>(kSampStartupWaitOperand), 0, 2);
 }
 
 void __cdecl RestartFromSaveSP() {
@@ -407,6 +416,9 @@ void __fastcall PostLoading(void* audio, void*) {
     if (g_commonInstalled) PortableOnce();
     g_coldStartup = false;
     if (g_sampApplied) RestoreSampPatches();
+
+    // A launcher without SA:MP arguments can load its client after BeforeStartup.
+    g_sampLaunch = g_sampLaunch || fastload_launch::SampModuleLoaded();
     if (g_sampLaunch) InstallSampStartupFade();
 }
 
