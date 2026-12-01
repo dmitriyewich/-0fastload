@@ -43,13 +43,13 @@ constexpr std::uintptr_t kGetUserFiles = 0x00744FB0;
 constexpr std::uintptr_t kSetDirMyDocuments = 0x00538860;
 constexpr std::uintptr_t kCallPostLoading = 0x00748D15;
 constexpr std::uintptr_t kRegisterClassImport = 0x00858284;
+constexpr std::uintptr_t kFadeOutSite = 0x748C9A;
 
 using StartupFn = int (__cdecl*)();
 using InitScreenFn = void (__cdecl*)(int, int);
 using FadeFn = void (__cdecl*)();
 using CameraFadeFn = void (__thiscall*)(void*, float, short);
 using AudioFn = void (__thiscall*)(void*);
-using DrawSpriteFn = void (__thiscall*)(void*, const void*, const void*);
 
 StartupFn g_originalStartup;
 InitScreenFn g_originalInitScreen;
@@ -57,7 +57,6 @@ FadeFn g_originalFadeIn;
 FadeFn g_originalFadeOut;
 AudioFn g_originalStartTune;
 AudioFn g_originalPostLoading;
-DrawSpriteFn g_originalDrawSplash;
 FadeFn g_originalRestartFromSave;
 CameraFadeFn g_originalScriptFade;
 WNDPROC g_originalWindowProc;
@@ -277,23 +276,65 @@ int __cdecl BeforeStartup() {
     return result;
 }
 
-void __cdecl InitScreen(int start, int dontFade) {
-    g_skippedClientScreen = g_coldStartup && g_originalDrawSplash && !GameValue<unsigned char>(kLoadingScreenActive);
-    if (!g_coldStartup) g_originalInitScreen(start, dontFade);
-    if (!g_skippedClientScreen) return;
-
-    // Ask the client to finish its own overlay. Its fade callbacks still run in RenderSplash.
-    const HMODULE client = GetModuleHandleW(L"vorbisFile.dll");
-    const auto hide = client ? reinterpret_cast<FadeFn>(
-        reinterpret_cast<std::uintptr_t>(GetProcAddress(client, "HideSplash"))) : nullptr;
-    if (hide) hide();
+bool ClientDisabledFadeOut() {
+    constexpr unsigned char disabled[] = {0x90, 0x90, 0x90, 0x90, 0x90};
+    return ImageMemory(kFadeOutSite, sizeof(disabled), kImageBase, Access::Code)
+        && Equal(kFadeOutSite, disabled, sizeof(disabled));
 }
 
-void __fastcall DrawSplash(void* sprite, void*, const void* rect, const void* colour) {
-    // The client can render again after state 9, with no sprite for the skipped loading screen.
-    if (g_skippedClientScreen && !GameValue<unsigned char>(kLoadingScreenActive)) return;
+constexpr std::uintptr_t kSplashDrawEntry = 0x58FFCB;
+const std::uintptr_t kSplashDrawContinue = kSplashDrawEntry + sizeof(fastload_patch::RelativeCall);
+
+__declspec(naked) void GuardSplashDraw() {
+    __asm {
+        cmp byte ptr [g_skippedClientScreen], 0
+        je draw
+        cmp byte ptr ds:[0BAB318h], 0
+        jne activated
+        // RenderSplash has 0x18 bytes of locals and two pending cdecl arguments here.
+        add esp, 20h
+        ret
+    activated:
+        mov byte ptr [g_skippedClientScreen], 0
+    draw:
+        mov al, byte ptr ds:[0BAB31Ch]
+        jmp dword ptr [kSplashDrawContinue]
+    }
+}
+
+bool InstallSplashDrawGuard() {
+    const auto guard = reinterpret_cast<std::uintptr_t>(&GuardSplashDraw);
+    if (BranchTo(kSplashDrawEntry, 0xE9, guard)) return true;
+
+    // This point follows the client's fade callback and precedes every sprite access.
+    // Arizona can restore all three Draw calls while the skipped screen has no textures.
+    constexpr unsigned char epilogueContext[] = {0x83, 0xC4, 0x08, 0x84, 0xC0};
+    if (!ImageMemory(kSplashDrawContinue, sizeof(epilogueContext), kImageBase, Access::Code)
+        || !Equal(kSplashDrawContinue, epilogueContext, sizeof(epilogueContext))) return false;
+
+    auto patch = Bytes(kSplashDrawEntry, {0xA0, 0x1C, 0xB3, 0xBA, 0}, {0xE9, 0, 0, 0, 0});
+    const fastload_patch::RelativeCall jump{0xE9, guard - kSplashDrawContinue};
+    memcpy(patch.replacement, &jump, sizeof(jump));
+    return Apply(&patch, 1);
+}
+
+void __cdecl InitScreen(int start, int dontFade) {
     g_skippedClientScreen = false;
-    g_originalDrawSplash(sprite, rect, colour);
+    if (!g_coldStartup) {
+        g_originalInitScreen(start, dontFade);
+        return;
+    }
+    if (!g_sampLaunch || GameValue<unsigned char>(kLoadingScreenActive)) return;
+
+    const auto hide = ResolveProc<FadeFn>(GetModuleHandleW(L"vorbisFile.dll"), "HideSplash");
+    if (!hide && !ClientDisabledFadeOut()) return;
+    if (!InstallSplashDrawGuard()) {
+        g_originalInitScreen(start, dontFade);
+        return;
+    }
+
+    g_skippedClientScreen = true;
+    if (hide) hide();
 }
 
 void __cdecl FadeIn() {
@@ -423,7 +464,7 @@ void __fastcall PostLoading(void* audio, void*) {
 }
 
 bool InstallCommonPatches() {
-    Patch patches[8]{};
+    Patch patches[6]{};
     if (!Call(patches[0], 0x748995, kSetDirMyDocuments, reinterpret_cast<std::uintptr_t>(&BeforeStartup), g_originalStartup)
         || !Call(patches[1], 0x748C23, 0x5902B0, reinterpret_cast<std::uintptr_t>(&InitScreen), g_originalInitScreen)
         || !Call(patches[2], 0x748C2B, 0x590860, reinterpret_cast<std::uintptr_t>(&FadeIn), g_originalFadeIn)
@@ -431,24 +472,11 @@ bool InstallCommonPatches() {
         || !Call(patches[4], kCallPostLoading, 0x5078F0, reinterpret_cast<std::uintptr_t>(&PostLoading), g_originalPostLoading))
         return false;
 
-    constexpr std::uintptr_t fadeOutSite = 0x748C9A;
-    if (Call(patches[5], fadeOutSite, 0x590990, reinterpret_cast<std::uintptr_t>(&FadeOut), g_originalFadeOut))
+    if (Call(patches[5], kFadeOutSite, 0x590990, reinterpret_cast<std::uintptr_t>(&FadeOut), g_originalFadeOut))
         return Apply(patches, 6);
 
     // Arizona can remove this CALL before ASI loading. Leave the client's bytes in place.
-    constexpr unsigned char disabledFadeOut[] = {0x90, 0x90, 0x90, 0x90, 0x90};
-    if (!g_sampLaunch || !ImageMemory(fadeOutSite, sizeof(disabledFadeOut), kImageBase, Access::Code)
-        || !Equal(fadeOutSite, disabledFadeOut, sizeof(disabledFadeOut))) return false;
-
-    // Cover both the current and previous sprite in RenderSplash. The rest of the renderer
-    // drives Arizona's overlay lifetime even when the skipped screen has no textures.
-    constexpr std::uintptr_t drawSites[] = {0x58FFFB, 0x59001B, 0x590059};
-    std::size_t count = 5;
-    for (const auto site : drawSites) {
-        if (!Call(patches[count++], site, 0x728350, reinterpret_cast<std::uintptr_t>(&DrawSplash), g_originalDrawSplash))
-            return false;
-    }
-    return Apply(patches, count);
+    return g_sampLaunch && ClientDisabledFadeOut() && Apply(patches, 5);
 }
 
 void InstallSinglePlayerPatches() {
