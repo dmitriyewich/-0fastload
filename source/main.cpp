@@ -37,12 +37,10 @@ using fastload_patch::Patch;
 
 constexpr std::uintptr_t kGameState = 0x00C8D4C0;
 constexpr std::uintptr_t kGameWindow = 0x00C8CF88;
-constexpr std::uintptr_t kForeground = 0x008D621C;
 constexpr std::uintptr_t kLoadingScreenActive = 0x00BAB318;
 constexpr std::uintptr_t kGetUserFiles = 0x00744FB0;
 constexpr std::uintptr_t kSetDirMyDocuments = 0x00538860;
 constexpr std::uintptr_t kCallPostLoading = 0x00748D15;
-constexpr std::uintptr_t kRegisterClassImport = 0x00858284;
 constexpr std::uintptr_t kFadeOutSite = 0x748C9A;
 
 using StartupFn = int (__cdecl*)();
@@ -59,29 +57,13 @@ AudioFn g_originalStartTune;
 AudioFn g_originalPostLoading;
 FadeFn g_originalRestartFromSave;
 CameraFadeFn g_originalScriptFade;
-WNDPROC g_originalWindowProc;
 
 bool g_commonInstalled;
 bool g_sampLaunch;
 bool g_coldStartup;
-bool g_startupWindowActive;
 bool g_skippedClientScreen;
 bool g_portableCalled;
 bool g_sampStartupFadePending;
-unsigned g_sampApplied;
-
-constexpr Patch kSampPatches[] = {
-    Bytes(0x747FB0, {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 0, 0, 0, 0},
-                    {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 1, 0, 0, 0}),
-    Bytes(0x748054, {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 0, 0, 0, 0},
-                    {0xC7, 0x05, 0x1C, 0x62, 0x8D, 0, 1, 0, 0, 0}),
-    Bytes(0x53BC72, {0xC6, 0x05, 0x7B, 0x67, 0xBA, 0, 1},
-                    {0xC6, 0x05, 0x7B, 0x67, 0xBA, 0, 0}),
-    Bytes(0x561AF0, {0xC6, 0x05, 0x49, 0xCB, 0xB7, 0, 1},
-                    {0xC6, 0x05, 0x49, 0xCB, 0xB7, 0, 0}),
-    Bytes(0x748CBD, {0x74, 0x0B}, {0x90, 0x90}),
-};
-constexpr auto kSampPatchCount = sizeof(kSampPatches) / sizeof(kSampPatches[0]);
 
 template <typename T>
 volatile T& GameValue(std::uintptr_t address) {
@@ -113,77 +95,12 @@ bool SupportedHost() {
         && Equal(0x748A93, dispatch, sizeof(dispatch))
         && ImageMemory(kGameState, sizeof(LONG), kImageBase, Access::Write)
         && ImageMemory(kGameWindow, sizeof(HWND), kImageBase, Access::Read)
-        && ImageMemory(kLoadingScreenActive, 1, kImageBase, Access::Read)
-        && ImageMemory(kForeground, sizeof(DWORD), kImageBase, Access::Write);
+        && ImageMemory(kLoadingScreenActive, 1, kImageBase, Access::Read);
 }
 
 template <typename Function>
 Function ResolveProc(HMODULE module, const char* name) {
     return module ? reinterpret_cast<Function>(reinterpret_cast<std::uintptr_t>(GetProcAddress(module, name))) : nullptr;
-}
-
-void ClearStartupWindow(HWND window) {
-    const auto user = GetModuleHandleW(L"user32.dll");
-    const auto gdi = GetModuleHandleW(L"gdi32.dll");
-    const auto getRect = ResolveProc<decltype(&GetClientRect)>(user, "GetClientRect");
-    const auto getDC = ResolveProc<decltype(&GetDC)>(user, "GetDC");
-    const auto releaseDC = ResolveProc<decltype(&ReleaseDC)>(user, "ReleaseDC");
-    const auto paint = ResolveProc<decltype(&PatBlt)>(gdi, "PatBlt");
-    RECT client;
-    if (!getRect || !getDC || !releaseDC || !paint || !getRect(window, &client)
-        || client.right <= 0 || client.bottom <= 0) return;
-    const HDC dc = getDC(window);
-    if (!dc) return;
-    paint(dc, 0, 0, client.right, client.bottom, BLACKNESS);
-    releaseDC(window, dc);
-}
-
-LRESULT CALLBACK StartupWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (!g_startupWindowActive || !lParam || window != GameValue<HWND>(kGameWindow))
-        return g_originalWindowProc(window, message, wParam, lParam);
-
-    if (message == WM_STYLECHANGING && static_cast<int>(wParam) == GWL_STYLE) {
-        const auto result = g_originalWindowProc(window, message, wParam, lParam);
-        auto& style = *reinterpret_cast<STYLESTRUCT*>(lParam);
-        // Let the following SetWindowPos or ShowWindow reveal the borderless window at its new size.
-        if ((style.styleOld & (WS_VISIBLE | WS_CAPTION | WS_POPUP)) == WS_CAPTION
-            && (style.styleNew & (WS_VISIBLE | WS_CAPTION | WS_POPUP)) == (WS_VISIBLE | WS_POPUP))
-            style.styleNew &= ~WS_VISIBLE;
-        return result;
-    }
-    if (message == WM_WINDOWPOSCHANGED) {
-        const auto flags = reinterpret_cast<const WINDOWPOS*>(lParam)->flags;
-        if (!(flags & SWP_HIDEWINDOW) && ((flags & SWP_SHOWWINDOW) || !(flags & SWP_NOSIZE))) {
-            const auto result = g_originalWindowProc(window, message, wParam, lParam);
-            ClearStartupWindow(window);
-            return result;
-        }
-    }
-    return g_originalWindowProc(window, message, wParam, lParam);
-}
-
-ATOM WINAPI RegisterStartupWindowClass(WNDCLASSA* windowClass) {
-    // Keep the game's WndProc callable so CLEO and window mods can still chain to it.
-    const auto original = *reinterpret_cast<decltype(&RegisterClassA)*>(kRegisterClassImport);
-    const auto windowProc = windowClass->lpfnWndProc;
-    if (!windowProc || g_originalWindowProc) return original(windowClass);
-    g_originalWindowProc = windowProc;
-    windowClass->lpfnWndProc = &StartupWindowProc;
-    const auto result = original(windowClass);
-    windowClass->lpfnWndProc = windowProc;
-    g_startupWindowActive = result != 0;
-    if (!result) g_originalWindowProc = nullptr;
-    return result;
-}
-
-void InstallStartupWindowPatch() {
-    if (!ImageMemory(kRegisterClassImport, sizeof(void*), kImageBase, Access::Read)) return;
-    constexpr std::uintptr_t site = 0x7486F5;
-    auto patch = Bytes(site, {0xFF, 0x15, 0x84, 0x82, 0x85, 0x00}, {0xE8, 0, 0, 0, 0, 0x90});
-    const fastload_patch::RelativeCall call{0xE8,
-        reinterpret_cast<std::uintptr_t>(&RegisterStartupWindowClass) - site - sizeof(fastload_patch::RelativeCall)};
-    memcpy(patch.replacement, &call, sizeof(call));
-    (void)Apply(&patch, 1);
 }
 
 bool PortableGetterReady() {
@@ -200,50 +117,6 @@ void PortableOnce(bool nativeCall = false) {
     if (!nativeCall) reinterpret_cast<char* (__cdecl*)()>(kGetUserFiles)();
 }
 
-void ApplySampPatches() {
-    if (g_sampApplied) return;
-
-    Patch pending[kSampPatchCount]{};
-    std::size_t count = 0;
-    unsigned mask = 0;
-    // Arizona owns both pause handlers and can change their operands during world init.
-    constexpr unsigned char clientPause[] = {0xC3, 0x05, 0x49, 0xCB, 0xB7, 0};
-    constexpr std::uintptr_t pause = 0x561AF0;
-    const bool clientOwnsPause = ImageMemory(pause, 8, kImageBase, Access::Code)
-        && Equal(pause, clientPause, sizeof(clientPause))
-        && GameValue<unsigned char>(pause + 6) <= 1 && GameValue<unsigned char>(pause + 7) == 0xC3;
-    for (std::size_t i = 0; i < kSampPatchCount; ++i) {
-        if (clientOwnsPause && (kSampPatches[i].address == pause || kSampPatches[i].address == 0x53BC72)) continue;
-        if (fastload_patch::Matches(kSampPatches[i], true)) continue;
-        pending[count++] = kSampPatches[i];
-        mask |= 1u << i;
-    }
-    if (count && Apply(pending, count)) g_sampApplied = mask;
-}
-
-void RestoreSampPatches() {
-    Patch owned[kSampPatchCount]{};
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < kSampPatchCount; ++i) {
-        if ((g_sampApplied & (1u << i)) && fastload_patch::Matches(kSampPatches[i], true))
-            owned[count++] = kSampPatches[i];
-    }
-    if (count && !Apply(owned, count, true)) {
-        for (std::size_t i = 0; i < count; ++i) (void)Apply(&owned[i], 1, true);
-    }
-    const bool restoreForeground = (g_sampApplied & 3) != 0
-        && fastload_patch::Matches(kSampPatches[0]) && fastload_patch::Matches(kSampPatches[1]);
-    g_sampApplied = 0;
-    if (!restoreForeground) return;
-
-    using ForegroundWindowFn = HWND (WINAPI*)();
-    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    const auto findForeground = user32 ? reinterpret_cast<ForegroundWindowFn>(
-        reinterpret_cast<std::uintptr_t>(GetProcAddress(user32, "GetForegroundWindow"))) : nullptr;
-    if (findForeground && GameValue<HWND>(kGameWindow))
-        GameValue<DWORD>(kForeground) = findForeground() == GameValue<HWND>(kGameWindow) ? 1u : 0u;
-}
-
 void __fastcall PostLoading(void* audio, void*);
 
 bool OwnsPostLoading() {
@@ -251,7 +124,6 @@ bool OwnsPostLoading() {
 }
 
 int __cdecl BeforeStartup() {
-    g_startupWindowActive = false;
     // The native directory setup already calls the getter when PortableGTA is ready.
     const bool ready = g_commonInstalled && PortableGetterReady();
     const bool nativeGetter = ready && BranchTo(kSetDirMyDocuments, 0xE8, kGetUserFiles);
@@ -264,12 +136,7 @@ int __cdecl BeforeStartup() {
 
     g_coldStartup = OwnsPostLoading();
     g_sampLaunch = g_sampLaunch || fastload_launch::SampModuleLoaded();
-    if (g_sampLaunch) {
-        if (g_coldStartup) {
-            ApplySampPatches();
-            if (g_sampApplied) GameValue<DWORD>(kForeground) = 1;
-        }
-    } else {
+    if (!g_sampLaunch) {
         // The executable has already performed its own reset. SA:MP still owns its signature.
         InterlockedCompareExchange(&state, 5, 0);
     }
@@ -354,7 +221,6 @@ void __fastcall StartTune(void* audio, void*) {
 
     PortableOnce();
     g_coldStartup = false;
-    if (g_sampApplied && !OwnsPostLoading()) RestoreSampPatches();
 }
 
 constexpr std::uintptr_t kSaveFadeClockPending = 0xC16EDC;
@@ -456,7 +322,6 @@ void __fastcall PostLoading(void* audio, void*) {
     g_originalPostLoading(audio);
     if (g_commonInstalled) PortableOnce();
     g_coldStartup = false;
-    if (g_sampApplied) RestoreSampPatches();
 
     // A launcher without SA:MP arguments can load its client after BeforeStartup.
     g_sampLaunch = g_sampLaunch || fastload_launch::SampModuleLoaded();
@@ -511,7 +376,6 @@ void Init(HMODULE self) {
 
     g_sampLaunch = fastload_launch::LooksLikeSamp();
     g_commonInstalled = InstallCommonPatches();
-    if (g_commonInstalled) InstallStartupWindowPatch();
     if (!g_sampLaunch) {
         InstallSinglePlayerPatches();
         if (g_commonInstalled) InstallSaveFadeSP();
