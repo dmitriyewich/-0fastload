@@ -48,9 +48,27 @@ inline bool ValidSlot(int slot) {
     return slot >= 0 && slot < kSlotCount;
 }
 
+using SlotOpenFn = decltype(&CreateFileA);
+inline SlotOpenFn g_openSlotFile{};
+
+inline void InitializeSlotFiles(bool modLoader) {
+    if (!modLoader) {
+        g_openSlotFile = &CreateFileA;
+        return;
+    }
+    // Mod Loader can redirect even absolute paths through the ASI import table.
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    g_openSlotFile = kernel ? reinterpret_cast<SlotOpenFn>(GetProcAddress(kernel, "CreateFileA")) : nullptr;
+}
+
+inline HANDLE OpenSlotFile(const char* path, DWORD access, DWORD share, DWORD creation) {
+    return g_openSlotFile
+        ? g_openSlotFile(path, access, share, nullptr, creation, FILE_ATTRIBUTE_NORMAL, nullptr)
+        : INVALID_HANDLE_VALUE;
+}
+
 inline int ReadSlot(const SlotFilePath& path) {
-    HANDLE file = CreateFileA(path.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = OpenSlotFile(path.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
     if (file == INVALID_HANDLE_VALUE) return kNoSlot;
     unsigned char bytes[2];
     DWORD size = 0;
@@ -81,7 +99,7 @@ inline bool WriteSlot(const SlotFilePath& path, int slot) {
     HANDLE file = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 3; ++attempt) {
         FormatHex(name + 14, static_cast<DWORD>(InterlockedIncrement(&sequence)));
-        file = CreateFileA(temporary, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        file = OpenSlotFile(temporary, GENERIC_WRITE, 0, CREATE_NEW);
         if (file != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_FILE_EXISTS) return false;
     }

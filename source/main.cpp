@@ -353,8 +353,10 @@ void InstallSinglePlayerPatches() {
         || !ImageMemory(kSaveStatus, sizeof(DWORD), kImageBase, Access::Write)
         || !ImageMemory(fastload_sp::kGetUserFiles, 5, kImageBase, Access::Code)) return;
 
-    Patch patches[4]{};
     const HMODULE modloader = GetModuleHandleW(L"modloader.asi");
+    InitializeSlotFiles(modloader != nullptr);
+
+    Patch patches[4]{};
     g_enabled =
         Call(patches[0], 0x53ECCB, 0x53E770, reinterpret_cast<std::uintptr_t>(&FrontendIdleSP),
              g_originalFrontend, modloader)
