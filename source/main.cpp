@@ -26,7 +26,6 @@ namespace detail {
 constexpr std::size_t kArgumentCapacity = 256;
 
 inline bool IsSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
-inline bool IsFlagPrefix(wchar_t ch) { return ch == L'-' || ch == L'/'; }
 inline wchar_t LowerAscii(wchar_t ch) {
     return ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
 }
@@ -53,20 +52,19 @@ inline const wchar_t* ReadArgument(const wchar_t* cursor, wchar_t (&argument)[kA
             ++slashes;
             ++cursor;
         }
-        if (*cursor == L'"') {
-            for (std::size_t i = 0; i < slashes / 2; ++i) append(L'\\');
-            if (slashes % 2) {
+        const bool quote = *cursor == L'"';
+        const std::size_t literalSlashes = quote ? slashes / 2 : slashes;
+        for (std::size_t i = 0; i < literalSlashes; ++i) append(L'\\');
+        if (quote) {
+            if (slashes % 2 || (quoted && cursor[1] == L'"')) {
                 append(L'"');
-            } else if (quoted && cursor[1] == L'"') {
-                append(L'"');
-                ++cursor;
+                if (!(slashes % 2)) ++cursor;
             } else {
                 quoted = !quoted;
             }
             ++cursor;
             continue;
         }
-        for (std::size_t i = 0; i < slashes; ++i) append(L'\\');
         if (!*cursor || (!quoted && IsSpace(*cursor))) break;
         append(*cursor++);
     }
@@ -86,18 +84,15 @@ inline bool IsPort(const wchar_t* value) {
 }
 
 inline bool IsHost(const wchar_t* value, bool attached) {
-    constexpr wchar_t kLocalhost[] = L"localhost";
     if (!*value || *value == L'-') return false;
 
     bool hasNamePart = false;
     bool dotted = false;
     unsigned colons = 0;
-    std::size_t length = 0;
-    bool localhost = true;
-    for (const wchar_t* cursor = value; *cursor; ++cursor, ++length) {
+    const wchar_t* localhost = L"localhost";
+    for (const wchar_t* cursor = value; *cursor; ++cursor) {
         const wchar_t ch = LowerAscii(*cursor);
-        if (localhost && (length >= sizeof(kLocalhost) / sizeof(*kLocalhost) - 1 || ch != kLocalhost[length]))
-            localhost = false;
+        if (localhost) localhost = *localhost && ch == *localhost ? localhost + 1 : nullptr;
         if ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') || ch >= L'\x0080') {
             hasNamePart = true;
         } else if (ch == L'.') {
@@ -111,7 +106,7 @@ inline bool IsHost(const wchar_t* value, bool attached) {
     }
     if (!hasNamePart && colons < 2) return false;
     // Bare attached host names are ambiguous with switches like -help.
-    return !attached || dotted || colons >= 2 || (localhost && length == sizeof(kLocalhost) / sizeof(*kLocalhost) - 1);
+    return !attached || dotted || colons >= 2 || (localhost && !*localhost);
 }
 
 }  // namespace detail
@@ -130,7 +125,7 @@ inline bool HasSampArguments(const wchar_t* commandLine) {
             (pendingValue == L'p' && detail::IsPort(argument))) return true;
         pendingValue = L'\0';
 
-        if (!detail::IsFlagPrefix(argument[0]) || !argument[1]) continue;
+        if ((argument[0] != L'-' && argument[0] != L'/') || !argument[1]) continue;
         const wchar_t flag = detail::LowerAscii(argument[1]);
         const wchar_t* value = argument + 2;
         if (!*value) {
@@ -642,11 +637,11 @@ using fastload_patch::Equal;
 using fastload_patch::ImageMemory;
 using fastload_patch::kImageBase;
 using fastload_patch::Patch;
+using fastload_sp::kGameState;
+using fastload_sp::kGetUserFiles;
 
-constexpr std::uintptr_t kGameState = 0x00C8D4C0;
 constexpr std::uintptr_t kGameWindow = 0x00C8CF88;
 constexpr std::uintptr_t kLoadingScreenActive = 0x00BAB318;
-constexpr std::uintptr_t kGetUserFiles = 0x00744FB0;
 constexpr std::uintptr_t kSetDirMyDocuments = 0x00538860;
 constexpr std::uintptr_t kCallPostLoading = 0x00748D15;
 constexpr std::uintptr_t kFadeOutSite = 0x748C9A;
@@ -704,11 +699,6 @@ bool SupportedHost() {
         && ImageMemory(kGameState, sizeof(LONG), kImageBase, Access::Write)
         && ImageMemory(kGameWindow, sizeof(HWND), kImageBase, Access::Read)
         && ImageMemory(kLoadingScreenActive, 1, kImageBase, Access::Read);
-}
-
-template <typename Function>
-Function ResolveProc(HMODULE module, const char* name) {
-    return module ? reinterpret_cast<Function>(reinterpret_cast<std::uintptr_t>(GetProcAddress(module, name))) : nullptr;
 }
 
 bool PortableGetterReady() {
@@ -801,7 +791,9 @@ void __cdecl InitScreen(int start, int dontFade) {
     }
     if (!g_sampLaunch || GameValue<unsigned char>(kLoadingScreenActive)) return;
 
-    const auto hide = ResolveProc<FadeFn>(GetModuleHandleW(L"vorbisFile.dll"), "HideSplash");
+    const HMODULE vorbis = GetModuleHandleW(L"vorbisFile.dll");
+    const auto hide = vorbis ? reinterpret_cast<FadeFn>(
+        reinterpret_cast<std::uintptr_t>(GetProcAddress(vorbis, "HideSplash"))) : nullptr;
     if (!hide && !ClientDisabledFadeOut()) return;
     if (!InstallSplashDrawGuard()) {
         g_originalInitScreen(start, dontFade);
