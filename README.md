@@ -68,11 +68,7 @@ build\Release\!0fastload.asi
 
 | Путь | Назначение |
 |------|------------|
-| `source/main.cpp` | точки установки и этапы первого запуска |
-| `source/patching.h` | проверка, применение и откат патчей |
-| `source/launch_mode.h` | определение режима запуска |
-| `source/single_player.h` | автослот и скрытие стартового меню |
-| `source/!0fastload.rc` | `VERSIONINFO` ресурсы PE |
+| `source/main.cpp` | запуск, патчи, определение режима и автослот |
 | `!0fastload.vcxproj` | проект Visual Studio |
 | `!0fastload.sln` | solution Visual Studio |
 | `.github/workflows/build-release-win32.yml` | сборка `Release\|Win32` и загрузка ASI в Assets |

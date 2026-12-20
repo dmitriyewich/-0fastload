@@ -19,9 +19,617 @@ extern "C" void* __cdecl memset(void* dst, int value, std::size_t size) {
     return dst;
 }
 
-#include "launch_mode.h"
-#include "patching.h"
-#include "single_player.h"
+namespace fastload_launch {
+namespace detail {
+
+// A DNS name can take 253 characters, plus the flag and terminator.
+constexpr std::size_t kArgumentCapacity = 256;
+
+inline bool IsSpace(wchar_t ch) { return ch == L' ' || ch == L'\t'; }
+inline bool IsFlagPrefix(wchar_t ch) { return ch == L'-' || ch == L'/'; }
+inline wchar_t LowerAscii(wchar_t ch) {
+    return ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
+}
+
+inline const wchar_t* SkipProgramName(const wchar_t* cursor) {
+    bool quoted = false;
+    while (*cursor && (quoted || !IsSpace(*cursor))) {
+        if (*cursor++ == L'"') quoted = !quoted;
+    }
+    return cursor;
+}
+
+inline const wchar_t* ReadArgument(const wchar_t* cursor, wchar_t (&argument)[kArgumentCapacity]) {
+    std::size_t length = 0;
+    auto append = [&](wchar_t ch) {
+        if (length < kArgumentCapacity - 1) argument[length] = ch;
+        if (length < kArgumentCapacity) ++length;
+    };
+
+    bool quoted = false;
+    while (*cursor && (quoted || !IsSpace(*cursor))) {
+        std::size_t slashes = 0;
+        while (*cursor == L'\\') {
+            ++slashes;
+            ++cursor;
+        }
+        if (*cursor == L'"') {
+            for (std::size_t i = 0; i < slashes / 2; ++i) append(L'\\');
+            if (slashes % 2) {
+                append(L'"');
+            } else if (quoted && cursor[1] == L'"') {
+                append(L'"');
+                ++cursor;
+            } else {
+                quoted = !quoted;
+            }
+            ++cursor;
+            continue;
+        }
+        for (std::size_t i = 0; i < slashes; ++i) append(L'\\');
+        if (!*cursor || (!quoted && IsSpace(*cursor))) break;
+        append(*cursor++);
+    }
+
+    argument[length < kArgumentCapacity ? length : 0] = L'\0';
+    return cursor;
+}
+
+inline bool IsPort(const wchar_t* value) {
+    unsigned port = 0;
+    for (; *value; ++value) {
+        if (*value < L'0' || *value > L'9') return false;
+        port = port * 10 + static_cast<unsigned>(*value - L'0');
+        if (port > 65535) return false;
+    }
+    return port != 0;
+}
+
+inline bool IsHost(const wchar_t* value, bool attached) {
+    constexpr wchar_t kLocalhost[] = L"localhost";
+    if (!*value || *value == L'-') return false;
+
+    bool hasNamePart = false;
+    bool dotted = false;
+    unsigned colons = 0;
+    std::size_t length = 0;
+    bool localhost = true;
+    for (const wchar_t* cursor = value; *cursor; ++cursor, ++length) {
+        const wchar_t ch = LowerAscii(*cursor);
+        if (localhost && (length >= sizeof(kLocalhost) / sizeof(*kLocalhost) - 1 || ch != kLocalhost[length]))
+            localhost = false;
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') || ch >= L'\x0080') {
+            hasNamePart = true;
+        } else if (ch == L'.') {
+            dotted = true;
+        } else if (ch == L':') {
+            ++colons;
+        } else if (ch != L'-' && ch != L'_' && !(ch == L'[' && cursor == value) &&
+                   !(ch == L']' && !cursor[1])) {
+            return false;
+        }
+    }
+    if (!hasNamePart && colons < 2) return false;
+    // Bare attached host names are ambiguous with switches like -help.
+    return !attached || dotted || colons >= 2 || (localhost && length == sizeof(kLocalhost) / sizeof(*kLocalhost) - 1);
+}
+
+}  // namespace detail
+
+inline bool HasSampArguments(const wchar_t* commandLine) {
+    if (!commandLine) return false;
+
+    const wchar_t* cursor = detail::SkipProgramName(commandLine);
+    wchar_t pendingValue = L'\0';
+    while (*cursor) {
+        while (detail::IsSpace(*cursor)) ++cursor;
+        wchar_t argument[detail::kArgumentCapacity];
+        cursor = detail::ReadArgument(cursor, argument);
+
+        if ((pendingValue == L'h' && detail::IsHost(argument, false)) ||
+            (pendingValue == L'p' && detail::IsPort(argument))) return true;
+        pendingValue = L'\0';
+
+        if (!detail::IsFlagPrefix(argument[0]) || !argument[1]) continue;
+        const wchar_t flag = detail::LowerAscii(argument[1]);
+        const wchar_t* value = argument + 2;
+        if (!*value) {
+            if (flag == L'c' || flag == L'd') return true;
+            if (flag == L'h' || flag == L'p') pendingValue = flag;
+        } else if ((flag == L'h' && detail::IsHost(value, true)) ||
+                   (flag == L'p' && detail::IsPort(value))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool SampModuleLoaded() { return GetModuleHandleW(L"samp.dll") != nullptr; }
+inline bool LooksLikeSamp() { return HasSampArguments(GetCommandLineW()) || SampModuleLoaded(); }
+
+}  // namespace fastload_launch
+
+namespace fastload_patch {
+
+constexpr std::uintptr_t kImageBase = 0x00400000;
+constexpr std::size_t kPageSize = 0x1000;
+constexpr std::size_t kMaxPatches = 8;
+
+struct Patch {
+    std::uintptr_t address;
+    std::size_t size;
+    unsigned char original[10];
+    unsigned char replacement[10];
+};
+
+template <std::size_t Size>
+constexpr Patch Bytes(std::uintptr_t address, const unsigned char (&original)[Size],
+                      const unsigned char (&replacement)[Size]) {
+    static_assert(Size <= sizeof(Patch::original));
+    Patch patch{address, Size, {}, {}};
+    for (std::size_t i = 0; i < Size; ++i) {
+        patch.original[i] = original[i];
+        patch.replacement[i] = replacement[i];
+    }
+    return patch;
+}
+
+enum class Access { Read, Write, Code };
+
+inline bool ImageMemory(std::uintptr_t address, std::size_t size, std::uintptr_t base, Access access) {
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region))
+        || region.State != MEM_COMMIT || region.Type != MEM_IMAGE
+        || reinterpret_cast<std::uintptr_t>(region.AllocationBase) != base
+        || (region.Protect & PAGE_GUARD)) return false;
+
+    const DWORD protection = region.Protect & 0xFF;
+    const bool code = protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE
+                   || protection == PAGE_EXECUTE_WRITECOPY;
+    const bool data = protection == PAGE_READONLY || protection == PAGE_READWRITE
+                   || protection == PAGE_WRITECOPY;
+    const bool write = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY
+                    || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    const bool allowed = access == Access::Code ? code : access == Access::Write ? write : (code || data);
+    const auto offset = address - reinterpret_cast<std::uintptr_t>(region.BaseAddress);
+    return allowed && offset < region.RegionSize && size <= region.RegionSize - offset;
+}
+
+inline bool Equal(std::uintptr_t address, const unsigned char* bytes, std::size_t size) {
+    const auto* actual = reinterpret_cast<const volatile unsigned char*>(address);
+    for (std::size_t i = 0; i < size; ++i) {
+        if (actual[i] != bytes[i]) return false;
+    }
+    return true;
+}
+
+inline bool Matches(const Patch& patch, bool reverse = false) {
+    return ImageMemory(patch.address, patch.size, kImageBase, Access::Code)
+        && Equal(patch.address, reverse ? patch.replacement : patch.original, patch.size);
+}
+
+#pragma pack(push, 1)
+struct RelativeCall {
+    unsigned char opcode;
+    std::uint32_t displacement;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(RelativeCall) == 5);
+
+inline std::uintptr_t Target(std::uintptr_t site, RelativeCall instruction) {
+    return site + sizeof(instruction) + instruction.displacement;
+}
+
+inline bool ReadBranch(std::uintptr_t site, unsigned char opcode, RelativeCall& branch) {
+    if (!ImageMemory(site, sizeof(branch), kImageBase, Access::Code)) return false;
+    memcpy(&branch, reinterpret_cast<const void*>(site), sizeof(branch));
+    return branch.opcode == opcode;
+}
+
+inline bool BranchTo(std::uintptr_t site, unsigned char opcode, std::uintptr_t target) {
+    RelativeCall branch{};
+    return ReadBranch(site, opcode, branch) && Target(site, branch) == target;
+}
+
+template <typename Function>
+bool Call(Patch& patch, std::uintptr_t site, std::uintptr_t vanilla, std::uintptr_t hook,
+          Function& original, HMODULE compatibleModule = nullptr) {
+    RelativeCall prior{};
+    if (!ReadBranch(site, 0xE8, prior)) return false;
+    const auto target = Target(site, prior);
+    const auto module = target == vanilla ? kImageBase : reinterpret_cast<std::uintptr_t>(compatibleModule);
+    if (!module || !ImageMemory(target, 1, module, Access::Code)) return false;
+    const RelativeCall replacement{0xE8, static_cast<std::uint32_t>(hook - site - sizeof(RelativeCall))};
+    patch.address = site;
+    patch.size = sizeof(prior);
+    memcpy(patch.original, &prior, sizeof(prior));
+    memcpy(patch.replacement, &replacement, sizeof(replacement));
+    original = reinterpret_cast<Function>(target);
+    return true;
+}
+
+struct Page {
+    std::uintptr_t address;
+    DWORD protection;
+    bool open;
+};
+
+inline bool Open(Page& page, bool saveProtection) {
+    if (page.open) return true;
+    DWORD previous = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(page.address), kPageSize, PAGE_EXECUTE_READWRITE, &previous))
+        return false;
+    if (saveProtection) page.protection = previous;
+    page.open = true;
+    return true;
+}
+
+inline bool Close(Page* pages, std::size_t count) {
+    bool restored = true;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& page = pages[i];
+        if (!page.open) continue;
+        DWORD previous = 0;
+        if (VirtualProtect(reinterpret_cast<void*>(page.address), kPageSize, page.protection, &previous))
+            page.open = false;
+        else
+            restored = false;
+    }
+    return restored;
+}
+
+inline bool Flush(const Page* pages, std::size_t count) {
+    bool flushed = true;
+    const HANDLE process = GetCurrentProcess();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!FlushInstructionCache(process, reinterpret_cast<const void*>(pages[i].address), kPageSize))
+            flushed = false;
+    }
+    return flushed;
+}
+
+// All callers apply at startup, or restore from the owning WinMain thread.
+inline bool Apply(const Patch* patches, std::size_t count, bool reverse = false) {
+    if (!count || count > kMaxPatches) return false;
+    Page pages[kMaxPatches]{};
+    std::size_t pageForPatch[kMaxPatches]{};
+    std::size_t pageCount = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& patch = patches[i];
+        const auto page = patch.address & ~(kPageSize - 1);
+        if (!patch.size || patch.size > sizeof(patch.original)
+            || patch.address - page + patch.size > kPageSize || !Matches(patch, reverse)) return false;
+        std::size_t index = 0;
+        while (index < pageCount && pages[index].address != page) ++index;
+        if (index == pageCount) pages[pageCount++].address = page;
+        pageForPatch[i] = index;
+    }
+
+    for (std::size_t i = 0; i < pageCount; ++i) {
+        if (!Open(pages[i], true)) {
+            if (!Close(pages, pageCount)) (void)Close(pages, pageCount);
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& patch = patches[i];
+        if (!Equal(patch.address, reverse ? patch.replacement : patch.original, patch.size)) {
+            if (!Close(pages, pageCount)) (void)Close(pages, pageCount);
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& patch = patches[i];
+        memcpy(reinterpret_cast<void*>(patch.address), reverse ? patch.original : patch.replacement, patch.size);
+    }
+
+    if (Flush(pages, pageCount) && Close(pages, pageCount)) return true;
+
+    for (std::size_t i = 0; i < pageCount; ++i) (void)Open(pages[i], false);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& patch = patches[i];
+        const auto* written = reverse ? patch.original : patch.replacement;
+        if (pages[pageForPatch[i]].open && Equal(patch.address, written, patch.size))
+            memcpy(reinterpret_cast<void*>(patch.address), reverse ? patch.replacement : patch.original, patch.size);
+    }
+    if (!Flush(pages, pageCount)) (void)Flush(pages, pageCount);
+    if (!Close(pages, pageCount)) (void)Close(pages, pageCount);
+    return false;
+}
+
+}  // namespace fastload_patch
+
+namespace fastload_sp {
+
+using FrontendFn = void (__cdecl*)();
+using CameraFn = void* (__cdecl*)(void*);
+using CheckSlotFn = bool (__cdecl*)(int);
+using LoadErrorFn = void* (__thiscall*)(void*, int, const char*, const char*);
+
+inline FrontendFn g_originalFrontend{};
+inline CameraFn g_originalCamera{};
+inline CheckSlotFn g_originalCheckSlot{};
+inline LoadErrorFn g_originalLoadError{};
+
+constexpr int kNoSlot = -1;
+constexpr int kSlotCount = 8;
+constexpr char kSlotFile[] = "!0fastload_lastslot.bin";
+
+struct SlotFilePath {
+    char path[MAX_PATH];
+    std::size_t prefixLength;
+};
+
+inline bool MakeSlotPath(const char* base, SlotFilePath& result) {
+    if (!base) return false;
+    constexpr std::size_t maxBase = MAX_PATH - sizeof(kSlotFile);
+    std::size_t length = 0;
+    while (length < maxBase && base[length]) ++length;
+    if (length == 0 || base[length]) return false;
+    const bool needsSlash = base[length - 1] != '\\' && base[length - 1] != '/';
+    if (needsSlash && length == maxBase) return false;
+
+    for (std::size_t i = 0; i < length; ++i) result.path[i] = base[i];
+    if (needsSlash) result.path[length++] = '\\';
+    result.prefixLength = length;
+    for (char c : kSlotFile) result.path[length++] = c;
+    return true;
+}
+
+inline bool ValidSlot(int slot) {
+    return slot >= 0 && slot < kSlotCount;
+}
+
+using SlotOpenFn = decltype(&CreateFileA);
+inline SlotOpenFn g_openSlotFile{};
+
+inline void InitializeSlotFiles(bool modLoader) {
+    if (!modLoader) {
+        g_openSlotFile = &CreateFileA;
+        return;
+    }
+    // Mod Loader can redirect even absolute paths through the ASI import table.
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    g_openSlotFile = kernel ? reinterpret_cast<SlotOpenFn>(GetProcAddress(kernel, "CreateFileA")) : nullptr;
+}
+
+inline HANDLE OpenSlotFile(const char* path, DWORD access, DWORD share, DWORD creation) {
+    return g_openSlotFile
+        ? g_openSlotFile(path, access, share, nullptr, creation, FILE_ATTRIBUTE_NORMAL, nullptr)
+        : INVALID_HANDLE_VALUE;
+}
+
+inline int ReadSlot(const SlotFilePath& path) {
+    HANDLE file = OpenSlotFile(path.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (file == INVALID_HANDLE_VALUE) return kNoSlot;
+    unsigned char bytes[2];
+    DWORD size = 0;
+    const BOOL ok = ReadFile(file, bytes, sizeof(bytes), &size, nullptr);
+    CloseHandle(file);
+    return ok && size == 1 && ValidSlot(bytes[0]) ? bytes[0] : kNoSlot;
+}
+
+inline void FormatHex(char* output, DWORD value) {
+    constexpr char digits[] = "0123456789abcdef";
+    for (int i = 7; i >= 0; --i) {
+        output[i] = digits[value & 15];
+        value >>= 4;
+    }
+}
+
+inline bool WriteSlot(const SlotFilePath& path, int slot) {
+    if (!ValidSlot(slot)) return false;
+    constexpr char tempName[] = "!0fl.00000000.00000000";
+    static_assert(sizeof(tempName) <= sizeof(kSlotFile));
+    static LONG sequence;
+    char temporary[MAX_PATH];
+    for (std::size_t i = 0; i < path.prefixLength; ++i) temporary[i] = path.path[i];
+    char* name = temporary + path.prefixLength;
+    for (std::size_t i = 0; i < sizeof(tempName); ++i) name[i] = tempName[i];
+    FormatHex(name + 5, GetCurrentProcessId());
+
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        FormatHex(name + 14, static_cast<DWORD>(InterlockedIncrement(&sequence)));
+        file = OpenSlotFile(temporary, GENERIC_WRITE, 0, CREATE_NEW);
+        if (file != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    }
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    const auto value = static_cast<unsigned char>(slot);
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, &value, sizeof(value), &written, nullptr);
+    const BOOL closed = CloseHandle(file);
+    if (ok && closed && written == sizeof(value)) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (MoveFileExA(temporary, path.path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+            const DWORD error = GetLastError();
+            // Windows can report ACCESS_DENIED during a concurrent replacement.
+            if (attempt == 2 || (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION
+                && error != ERROR_ACCESS_DENIED)) break;
+            Sleep(1);
+        }
+    }
+    DeleteFileA(temporary);
+    return false;
+}
+
+constexpr std::uintptr_t kGetUserFiles = 0x00744FB0;
+constexpr std::uintptr_t kMenuManager = 0x00BA6748;
+constexpr std::uintptr_t kMissionPack = 0x00B72910;
+constexpr std::uintptr_t kUserPause = 0x00B7CB49;
+constexpr std::uintptr_t kSaveStatus = 0x00C17034;
+constexpr std::uintptr_t kGameState = 0x00C8D4C0;
+
+constexpr DWORD kFrontendState = 7;
+constexpr DWORD kPlayingState = 9;
+constexpr unsigned char kLoadPage = 13;
+constexpr int kStartupTicks = 2;
+constexpr int kMaxHiddenTicks = 16;
+
+enum MenuOffset : std::size_t {
+    kDeactivate = 0x32,
+    kActive = 0x5C,
+    kLoading = 0x60,
+    kPage = 0x15D,
+    kSlot = 0x15F,
+    kLoadRequest = 0x1B3C,
+};
+
+enum class LoadResult : unsigned char { Pending, Accepted, Rejected, Restored, Superseded };
+
+struct AutoLoadAttempt {
+    int slot;
+    unsigned char previousPage;
+    unsigned char previousSlot;
+    unsigned char previousMissionPack;
+    unsigned char previousUserPause;
+    DWORD previousSaveStatus;
+    LoadResult result;
+};
+
+inline AutoLoadAttempt* g_autoLoad{};
+inline bool g_enabled{};
+inline bool g_hideCamera{};
+inline bool g_sampDetected{};
+inline int g_startupTicks{};
+inline int g_autoloadHideTicks{};
+
+inline bool IsSampNow() {
+    if (!g_sampDetected) g_sampDetected = fastload_launch::SampModuleLoaded();
+    return g_sampDetected;
+}
+
+inline volatile unsigned char* Menu() {
+    return reinterpret_cast<volatile unsigned char*>(kMenuManager);
+}
+
+inline volatile unsigned char& MissionPack() {
+    return *reinterpret_cast<volatile unsigned char*>(kMissionPack);
+}
+
+inline volatile unsigned char& UserPause() {
+    return *reinterpret_cast<volatile unsigned char*>(kUserPause);
+}
+
+inline volatile DWORD& SaveStatus() {
+    return *reinterpret_cast<volatile DWORD*>(kSaveStatus);
+}
+
+inline bool CurrentSlotPath(SlotFilePath& path) {
+    using GetUserFilesFn = char* (__cdecl*)();
+    if (IsSampNow()) return false;
+    const char* base = reinterpret_cast<GetUserFilesFn>(kGetUserFiles)();
+    return !IsSampNow() && MakeSlotPath(base, path);
+}
+
+inline void RestoreAutoLoad(AutoLoadAttempt& attempt) {
+    auto* menu = Menu();
+    if (menu[kPage] == kLoadPage) menu[kPage] = attempt.previousPage;
+    if (menu[kSlot] == attempt.slot) menu[kSlot] = attempt.previousSlot;
+    // Only the stock load page owns this flag and its validator consumes it.
+    menu[kLoadRequest] = 0;
+    if (MissionPack() == 0) MissionPack() = attempt.previousMissionPack;
+    if (UserPause() == 0) UserPause() = attempt.previousUserPause;
+    if (attempt.result == LoadResult::Rejected) SaveStatus() = attempt.previousSaveStatus;
+    attempt.result = LoadResult::Restored;
+}
+
+inline void* __cdecl CameraBeginSP(void* camera) {
+    if (g_enabled && g_hideCamera && !IsSampNow()) return nullptr;
+    return g_originalCamera(camera);
+}
+
+inline bool __cdecl CheckSlotSP(int slot) {
+    if (!g_enabled) return g_originalCheckSlot(slot);
+    if (g_autoLoad && g_autoLoad->result == LoadResult::Pending) {
+        if (g_autoLoad->slot != slot) {
+            const bool accepted = g_originalCheckSlot(slot);
+            if (accepted) g_autoLoad->result = LoadResult::Superseded;
+            return accepted;
+        }
+        const bool accepted = !IsSampNow() && g_originalCheckSlot(slot) && !IsSampNow();
+        g_autoLoad->result = accepted ? LoadResult::Accepted : LoadResult::Rejected;
+        return accepted;
+    }
+
+    const bool accepted = g_originalCheckSlot(slot);
+    if (accepted && !g_autoLoad && ValidSlot(slot)) {
+        SlotFilePath path;
+        if (CurrentSlotPath(path)) (void)WriteSlot(path, slot);
+    }
+    return accepted;
+}
+
+inline void* __fastcall LoadErrorSP(void* menu, void*, int page, const char* title, const char* text) {
+    // This call is reached immediately after the stock validator rejects page 13.
+    if (g_enabled && g_autoLoad && g_autoLoad->result == LoadResult::Rejected && menu == Menu()) {
+        RestoreAutoLoad(*g_autoLoad);
+        return nullptr;
+    }
+    return g_originalLoadError(menu, page, title, text);
+}
+
+inline bool CanAutoLoad() {
+    auto* menu = Menu();
+    return menu[kActive] && !menu[kDeactivate] && !menu[kLoading] && !menu[kLoadRequest] && menu[kPage] != kLoadPage;
+}
+
+inline void __cdecl FrontendIdleSP() {
+    if (!g_enabled || (g_startupTicks == kStartupTicks && g_autoloadHideTicks == 0) || g_hideCamera || IsSampNow()) {
+        g_originalFrontend();
+        return;
+    }
+
+    const DWORD state = *reinterpret_cast<volatile const DWORD*>(kGameState);
+    if (state != kFrontendState) {
+        if (state >= kPlayingState) {
+            g_startupTicks = kStartupTicks;
+            g_autoloadHideTicks = 0;
+        }
+        g_originalFrontend();
+        return;
+    }
+
+    const bool tryAutoload = g_startupTicks == kStartupTicks - 1;
+    if (g_startupTicks == kStartupTicks) {
+        --g_autoloadHideTicks;
+    } else {
+        ++g_startupTicks;
+    }
+
+    AutoLoadAttempt attempt{};
+    SlotFilePath path;
+    if (tryAutoload && CanAutoLoad() && CurrentSlotPath(path)) {
+        const int slot = ReadSlot(path);
+        if (slot != kNoSlot && !IsSampNow() && CanAutoLoad()) {
+            auto* menu = Menu();
+            attempt = {slot, menu[kPage], menu[kSlot], MissionPack(), UserPause(), SaveStatus(), LoadResult::Pending};
+            menu[kSlot] = static_cast<unsigned char>(slot);
+            menu[kPage] = kLoadPage;
+            menu[kLoadRequest] = 1;
+            MissionPack() = 0;
+            UserPause() = 0;
+            g_autoLoad = &attempt;
+        }
+    }
+
+    g_hideCamera = true;
+    g_originalFrontend();
+    g_hideCamera = false;
+    if (g_autoLoad) {
+        if (attempt.result == LoadResult::Accepted) {
+            g_autoloadHideTicks = kMaxHiddenTicks - kStartupTicks;
+        } else if (attempt.result != LoadResult::Restored && attempt.result != LoadResult::Superseded) {
+            RestoreAutoLoad(attempt);
+        }
+        g_autoLoad = nullptr;
+    }
+}
+
+} // namespace fastload_sp
 
 namespace {
 
