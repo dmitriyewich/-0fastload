@@ -49,11 +49,28 @@ jobs:
           name: fastload-release-win32
           path: release
 
+      - name: Package one ASI in a ZIP
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          asi = Path('release/!0fastload.asi')
+          archive = Path('release/0fastload.zip')
+          with ZipFile(archive, 'w', compression=ZIP_DEFLATED) as output:
+              output.write(asi, arcname=asi.name)
+          with ZipFile(archive) as output:
+              if output.namelist() != [asi.name] or output.read(asi.name) != asi.read_bytes():
+                  raise SystemExit('ZIP contents do not match the build')
+          print('ZIP SHA-256:', sha256(archive.read_bytes()).hexdigest())
+          PY
+
       - name: Upload release asset
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          mv -- 'release/!0fastload.asi' release/0fastload.asi
-          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" release/0fastload.asi
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" 'release/0fastload.zip#!0fastload.asi'

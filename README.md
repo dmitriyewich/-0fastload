@@ -30,9 +30,9 @@
 
 ## Установка
 
-При публикации релиза GitHub Actions собирает плагин в `Release|Win32` из коммита тега и добавляет `0fastload.asi` в **Assets**.
+При публикации релиза GitHub Actions собирает плагин в `Release|Win32` из коммита тега и добавляет в **Assets** архив `0fastload.zip` с подписью `!0fastload.asi`.
 
-1. Скачайте `0fastload.asi` из **Assets** и переименуйте файл в `!0fastload.asi`. [Релизы](https://github.com/dmitriyewich/-0fastload/releases)
+1. Скачайте `0fastload.zip` из **Assets** и извлеките `!0fastload.asi`. [Релизы](https://github.com/dmitriyewich/-0fastload/releases)
 2. Положите `!0fastload.asi` рядом с `gta_sa.exe` или в папку, которую сканирует ASI-loader.
 3. При обновлении с [v1.4](https://github.com/dmitriyewich/-0fastload/releases/tag/v1.4) уберите старый `0fastload.asi` из папок, которые сканирует ASI-loader.
 
