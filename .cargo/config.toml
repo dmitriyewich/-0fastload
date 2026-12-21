@@ -1,0 +1,6 @@
+[build]
+target = "i686-pc-windows-msvc"
+target-dir = "build/cargo"
+
+[target.i686-pc-windows-msvc]
+linker = "rust-lld"

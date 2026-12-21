@@ -1,0 +1,21 @@
+[package]
+name = "fastload"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "source/lib.rs"
+crate-type = ["cdylib"]
+
+[profile.dev]
+opt-level = 1
+lto = true
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
