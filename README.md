@@ -17,9 +17,9 @@
 - В SA:MP убирает 500-мс паузу и плавное проявление стартовой камеры при совпадении штатных команд `main.scm`. Переход звука сохраняется.
 - Сворачивание, фокус и оформление окна обрабатывает сама игра во всех режимах.
 - В одиночной игре ненадолго скрывает главное меню при запуске.
-- Только в одиночной игре запоминает принятый игрой слот из главного меню или меню паузы. При следующем запуске проверяет слот один раз и загружает его. При отсутствующем или повреждённом сохранении открывается обычное меню.
+- В одиночной игре запоминает слот, который игра приняла при загрузке из главного меню или меню паузы. При следующем запуске плагин один раз передаёт этот слот игре для проверки и загрузки. Если маркера нет, он повреждён или игра отклоняет сохранение, открывается обычное меню.
 - В одиночной игре убирает выдержку чёрного экрана и плавное проявление после загрузки сохранения при старте и из меню паузы. Переход звука и вступление новой игры работают штатно.
-- Маркер `!0fastload_lastslot.bin` содержит один байт. Плагин атомарно заменяет его в каталоге userfiles, полученном через игровой getter. PortableGTA использует свой каталог после установки перенаправления. При загрузке ASI через Mod Loader маркер остаётся в каталоге userfiles.
+- Маркер `!0fastload_lastslot.bin` хранит один байт с номером слота от `0` до `7`. Плагин атомарно заменяет файл в каталоге сохранений (`userfiles`), путь к которому сообщает игра. Если PortableGTA уже перенаправил этот путь, маркер попадает в его каталог. При установке через Mod Loader маркер также остаётся рядом с сохранениями.
 
 ## Совместимость
 
@@ -30,7 +30,7 @@
 
 ## Установка
 
-При публикации релиза GitHub Actions собирает плагин в `Release|Win32` из коммита тега и добавляет в **Assets** архив `0fastload.zip` с подписью `!0fastload.asi`.
+При публикации релиза GitHub Actions собирает плагин для Win32 в профиле `release` из коммита тега и добавляет в **Assets** архив `0fastload.zip` с подписью `!0fastload.asi`.
 
 1. Скачайте `0fastload.zip` из **Assets** и извлеките `!0fastload.asi`. [Релизы](https://github.com/dmitriyewich/-0fastload/releases)
 2. Положите `!0fastload.asi` рядом с `gta_sa.exe` или в папку, которую сканирует ASI-loader.
@@ -40,41 +40,59 @@
 
 ## Сборка
 
-Требования:
+Плагин написан на Rust 2024. Готовый ASI не требует установки Rust и библиотек Visual C++.
 
-- **Visual Studio 2026** (или Build Tools) с **Desktop development with C++**, toolset **v145**;
-- **Windows SDK 10.0.26100.0**;
-- целевая платформа **Win32**.
+### Через Cargo без MSBuild
 
-Сборка через solution использует платформу `x86`.
+Установите Rust stable MSVC с Cargo, компоненты MSVC для x86 и Windows SDK из Visual Studio или Build Tools. Проверено с Rust 1.100.1, v145 и Windows SDK 10.0.26100.0.
 
-```powershell
-& 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe' '.\!0fastload.sln' /t:Build /p:Configuration=Release /p:Platform=x86
-```
-
-Сборка напрямую из проекта использует платформу `Win32`.
+В PowerShell из корня проекта один раз добавьте 32-битную цель и соберите плагин.
 
 ```powershell
-& 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe' '.\!0fastload.vcxproj' /t:Build /p:Configuration=Release /p:Platform=Win32
+rustup target add i686-pc-windows-msvc
+.\build.ps1
 ```
 
-Обе команды создают файл
+Скрипт запускает Cargo и сохраняет `build\Release\!0fastload.asi`. Команда `.\build.ps1 Debug` создаёт `build\Debug\!0fastload.asi` и `build\Debug\fastload.pdb`.
 
-```text
-build\Release\!0fastload.asi
+Без скрипта можно выполнить `cargo build --locked --release`. Полученный `build\cargo\i686-pc-windows-msvc\release\fastload.dll` переименуйте в `!0fastload.asi` при установке.
+
+Release использует `no_std`, LTO, оптимизацию размера и точку входа `DllMain@12`. Встроенного манифеста нет. Плагин импортирует только `KERNEL32.dll`.
+
+### Проверки
+
+Для проверки форматирования и кода понадобятся компоненты `rustfmt` и `clippy`. Если они отсутствуют, выполните `rustup component add rustfmt clippy`.
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-Release собирается без встроенного манифеста.
+### Через Visual Studio 2026 или MSBuild
+
+Для сборки через MSBuild нужны Rust с целью `i686-pc-windows-msvc`, набор инструментов MSVC `v145` и Windows SDK `10.0.26100.0`. Проект использует платформу `Win32`, решение — `x86`. Оба вызывают `build.ps1`. Для Visual Studio Community укажите путь к MSBuild и выполните одну из двух команд.
+
+```powershell
+$msbuild = 'C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe'
+& $msbuild '.\!0fastload.vcxproj' /t:Build /p:Configuration=Release /p:Platform=Win32
+& $msbuild '.\!0fastload.sln' /t:Build /p:Configuration=Release /p:Platform=x86
+```
 
 ## Структура репозитория
 
 | Путь | Назначение |
 |------|------------|
-| `source/main.cpp` | запуск, патчи, определение режима и автослот |
-| `!0fastload.vcxproj` | проект Visual Studio |
-| `!0fastload.sln` | solution Visual Studio |
-| `.github/workflows/build-release-win32.yml` | сборка `Release\|Win32` и загрузка ASI в Assets |
-| `README.md` | текущая документация |
+| `source/lib.rs`, `source/runtime.rs` | точка входа и поддержка сборки без CRT |
+| `source/win.rs`, `source/game.rs` | WinAPI, проверка образа GTA и доступ к игровым данным |
+| `source/patch.rs` | проверка инструкций, установка и откат группы патчей |
+| `source/launch.rs`, `source/startup.rs` | аргументы запуска, PortableGTA, заставки и музыка |
+| `source/fade.rs` | переходы камеры в SA:MP и после загрузки сохранения |
+| `source/sp.rs`, `source/slot.rs` | меню одиночной игры, автозагрузка и маркер слота |
+| `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `build.rs` | цель x86, профили Cargo и параметры линковки |
+| `build.ps1` | сборка через Cargo и подготовка ASI |
+| `!0fastload.vcxproj`, `!0fastload.sln` | запуск сборки из Visual Studio и MSBuild |
+| `.github/workflows/build-release-win32.yml` | проверки, сборка Win32 и упаковка релиза |
 
 ## Примечания
 
