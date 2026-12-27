@@ -39,7 +39,6 @@ namespace FastloadTiming {
 }
 '@
 }
-$hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $launch = @{ FilePath = $exe.FullName; WorkingDirectory = $exe.DirectoryName; PassThru = $true }
 if ($GameArguments) { $launch.ArgumentList = $GameArguments }
@@ -85,6 +84,9 @@ try {
 } finally {
     [void][FastloadTiming.Probe]::CloseHandle($handle)
 }
+# Hash after the measurement; reading the executable first would warm the
+# filesystem cache and distort a cold-start comparison.
+$hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash
 [pscustomobject]@{
     exeSha256 = $hash
     processId = $process.Id

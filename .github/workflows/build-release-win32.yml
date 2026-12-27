@@ -35,6 +35,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked
 
+      - name: Check audit tools
+        run: |
+          python tools/check_gta.py --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [void][scriptblock]::Create((Get-Content tools/measure-startup.ps1 -Raw))
+
       - name: Build debug and release Win32
         run: |
           .\build.ps1 Debug

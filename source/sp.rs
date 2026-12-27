@@ -15,12 +15,15 @@ const CAMERA_BEGIN: usize = 0x619450;
 const CHECK_SLOT: usize = 0x5d1380;
 const LOAD_ERROR: usize = 0x576ae0;
 const DEACTIVATE: usize = MENU + 0x32;
+const ACTIVATE: usize = MENU + 0x33;
 const LOADING: usize = MENU + 0x60;
 const SLOT: usize = MENU + 0x15f;
 const REQUEST: usize = MENU + 0x1b3c;
 const MISSION_PACK: usize = 0xb72910;
 const SAVE_STATUS: usize = 0xc17034;
 const LOAD_PAGE: u8 = 13;
+const MAIN_MENU: u8 = 34;
+const UNINITIALIZED_MENU: u8 = 42;
 const STARTUP_TICKS: u8 = 2;
 const MAX_HIDDEN_TICKS: u8 = 16;
 
@@ -87,13 +90,34 @@ unsafe fn current_path(startup: bool) -> Option<SlotPath> {
     }
 }
 
+fn menu_allows_autoload(
+    active: u8,
+    activate: u8,
+    deactivate: u8,
+    loading: u8,
+    request: u8,
+    page: u8,
+) -> bool {
+    active != 0
+        && activate == 0
+        && deactivate == 0
+        && loading == 0
+        && request == 0
+        // Page 42 is the native initial page before the first menu draw;
+        // page 34 is FEM_MM (main menu). Never replace an unrelated menu.
+        && matches!(page, MAIN_MENU | UNINITIALIZED_MENU)
+}
+
 unsafe fn can_load() -> bool {
     unsafe {
-        read::<u8>(ACTIVE) != 0
-            && read::<u8>(DEACTIVATE) == 0
-            && read::<u8>(LOADING) == 0
-            && read::<u8>(REQUEST) == 0
-            && read::<u8>(PAGE) != LOAD_PAGE
+        menu_allows_autoload(
+            read(ACTIVE),
+            read(ACTIVATE),
+            read(DEACTIVATE),
+            read(LOADING),
+            read(REQUEST),
+            read(PAGE),
+        )
     }
 }
 
@@ -244,6 +268,11 @@ unsafe extern "C" fn frontend_idle() {
             TICKS += 1;
             if TICKS == STARTUP_TICKS {
                 ATTEMPT = Attempt::begin();
+                if { ATTEMPT }.is_none() {
+                    // The stock menu has initialized. If there's nothing to
+                    // autoload, render this frame instead of hiding one more.
+                    return original();
+                }
             }
         }
 
@@ -294,5 +323,25 @@ pub(crate) unsafe fn install() {
             Patch::call(0x578ef2, CHECK_SLOT, check_slot as *const ()),
             Patch::call(0x578f37, LOAD_ERROR, load_error as *const ()),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_autoload_from_initialized_startup_menu() {
+        for page in [MAIN_MENU, UNINITIALIZED_MENU] {
+            assert!(menu_allows_autoload(1, 0, 0, 0, 0, page));
+            assert!(!menu_allows_autoload(0, 0, 0, 0, 0, page));
+            assert!(!menu_allows_autoload(1, 1, 0, 0, 0, page));
+            assert!(!menu_allows_autoload(1, 0, 1, 0, 0, page));
+            assert!(!menu_allows_autoload(1, 0, 0, 1, 0, page));
+            assert!(!menu_allows_autoload(1, 0, 0, 0, 1, page));
+        }
+        for page in [0, 1, 9, LOAD_PAGE, 20, 33, 35, 41, 43, 255] {
+            assert!(!menu_allows_autoload(1, 0, 0, 0, 0, page));
+        }
     }
 }

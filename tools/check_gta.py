@@ -42,6 +42,9 @@ SIGNATURES = {
     0x745198: "b8 68 23 c9 00 83 c4 0c c3",
     0x578ED6: "a0 84 82 ba 00 84 c0 75 0b",
     0x578F29: "68 00 54 86 00 68 f8 53 86 00 6a 14 8b ce",
+    0x5745DD: "c6 86 5d 01 00 00 2a",
+    0x576FCA: "88 5e 33 88 5e 32",
+    0x748C6B: "c6 05 7b 67 ba 00 01",
 }
 
 # Virtual data may be in BSS and must not be interpreted as on-disk bytes.
@@ -107,6 +110,40 @@ class PE:
         return self.data[raw + offset:raw + offset + size]
 
 
+SAMP_SCM_OFFSET = 0xC682  # ScriptSpace (0xA49960) + offset = 0xA55FE2
+SAMP_SCM_SEQUENCE = bytes.fromhex("01 00 05 f4 01 6a 01 05 e8 03 04 01 02 00 01 a2 c6 00 00")
+SAMP_STATE = bytes.fromhex("c7 05 c0 d4 c8 00 08 00 00 00")
+
+
+def audit_scm(path):
+    data = path.read_bytes()
+    matched = data[SAMP_SCM_OFFSET:SAMP_SCM_OFFSET + len(SAMP_SCM_SEQUENCE)] == SAMP_SCM_SEQUENCE
+    print(f"{path.name}: SA:MP startup script {'matched' if matched else 'mismatch'}")
+    return 0 if matched else 1
+
+
+def audit_samp(path):
+    # SA:MP binaries use varying PE image bases. This checks only the
+    # invariant state transition instruction, not a version-specific hook.
+    data = path.read_bytes()
+    if data[:2] != b"MZ" or len(data) < 64:
+        raise ValueError(f"{path.name}: not a PE image")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, pe + 4)[0] != 0x14C:
+        raise ValueError(f"{path.name}: not an x86 PE image")
+    sections = struct.unpack_from("<H", data, pe + 6)[0]
+    section_table = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
+    matches = 0
+    for i in range(sections):
+        header = section_table + i * 40
+        raw_size, raw = struct.unpack_from("<II", data, header + 16)
+        flags = struct.unpack_from("<I", data, header + 36)[0]
+        if flags & 0x20000000:
+            matches += data[raw:raw + raw_size].count(SAMP_STATE)
+    print(f"{path.parent.name}/{path.name}: {matches} client transition(s) to state 8")
+    return 0 if matches == 1 else 1
+
+
 def audit(exe):
     data = exe.read_bytes()
     pe = PE(data)
@@ -137,7 +174,15 @@ def audit(exe):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
+    parser.add_argument("--samp-scm", type=Path, action="append", default=[])
+    parser.add_argument("--samp-dll", type=Path, action="append", default=[])
     try:
-        raise SystemExit(audit(parser.parse_args().exe))
+        args = parser.parse_args()
+        result = audit(args.exe)
+        for path in args.samp_scm:
+            result |= audit_scm(path)
+        for path in args.samp_dll:
+            result |= audit_samp(path)
+        raise SystemExit(result)
     except (OSError, ValueError, struct.error) as error:
         parser.exit(1, f"{error}\n")
