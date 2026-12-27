@@ -62,8 +62,8 @@ pub(crate) unsafe fn install_samp() {
             return;
         }
         PENDING = true;
-        // WAIT 0 still yields to the game loop. The operand is unaligned.
-        if memory(WAIT + 3, 2, WRITE) {
+        // Arizona needs the original delay while streaming the login scene.
+        if crate::win::module!("arizona.asi") == 0 && memory(WAIT + 3, 2, WRITE) {
             core::ptr::write_unaligned((WAIT + 3) as *mut u16, 0);
         }
     }
