@@ -1,6 +1,9 @@
 //! Single-player frontend. The game calls these hooks synchronously on the
 //! main thread. Copy the attempt state before re-entering the game.
-use crate::game::{self, GET_USER_FILES, STATE, read, write};
+use crate::game::{
+    self, GET_USER_FILES, MENU, MENU_ACTIVE as ACTIVE, MENU_PAGE as PAGE, STATE, USER_PAUSE, read,
+    write,
+};
 use crate::patch::{self, CALL, Patch, target};
 use crate::slot::{self, SlotPath};
 use crate::win::{self, CODE, IMAGE, WRITE, memory};
@@ -11,15 +14,11 @@ const FRONTEND: usize = 0x53e770;
 const CAMERA_BEGIN: usize = 0x619450;
 const CHECK_SLOT: usize = 0x5d1380;
 const LOAD_ERROR: usize = 0x576ae0;
-const MENU: usize = 0xba6748;
 const DEACTIVATE: usize = MENU + 0x32;
-const ACTIVE: usize = MENU + 0x5c;
 const LOADING: usize = MENU + 0x60;
-const PAGE: usize = MENU + 0x15d;
 const SLOT: usize = MENU + 0x15f;
 const REQUEST: usize = MENU + 0x1b3c;
 const MISSION_PACK: usize = 0xb72910;
-const USER_PAUSE: usize = 0xb7cb49;
 const SAVE_STATUS: usize = 0xc17034;
 const LOAD_PAGE: u8 = 13;
 const STARTUP_TICKS: u8 = 2;

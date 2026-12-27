@@ -4,6 +4,10 @@ use crate::patch::matches_code;
 use crate::win::{self, IMAGE, PAGE, READ, WRITE, memory};
 use core::ptr;
 
+pub(crate) const MENU: usize = 0xba6748;
+pub(crate) const MENU_ACTIVE: usize = MENU + 0x5c;
+pub(crate) const MENU_PAGE: usize = MENU + 0x15d;
+pub(crate) const USER_PAUSE: usize = 0xb7cb49;
 pub(crate) const STATE: usize = 0xc8d4c0;
 pub(crate) const SCREEN_ACTIVE: usize = 0xbab318;
 pub(crate) const GET_USER_FILES: usize = 0x744fb0;

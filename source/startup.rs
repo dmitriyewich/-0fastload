@@ -22,6 +22,7 @@ static mut INSTALLED: bool = false;
 static mut SAMP: bool = false;
 static mut COLD: bool = false;
 static mut SKIPPED: bool = false;
+static mut LOADING_FINISHED: bool = false;
 static mut PORTABLE_CALLED: bool = false;
 
 /// Only called on the game thread after initialization.
@@ -171,6 +172,25 @@ unsafe extern "thiscall" fn start_tune(audio: usize) {
     }
 }
 
+// The frontend can leave the timer paused on page 42 after closing the menu.
+unsafe fn resume_samp_startup() {
+    const END_USER_PAUSE: usize = 0x561b00;
+    unsafe {
+        if read::<u32>(STATE) == 9
+            && read::<u8>(game::MENU_ACTIVE) == 0
+            && read::<u8>(game::MENU_PAGE) == 42
+            && read::<u8>(game::USER_PAUSE) == 1
+            && matches_code(
+                END_USER_PAUSE,
+                &[0xc6, 0x05, 0x49, 0xcb, 0xb7, 0x00, 0x00, 0xc3],
+            )
+        {
+            let resume: unsafe extern "C" fn() = transmute(END_USER_PAUSE);
+            resume();
+        }
+    }
+}
+
 unsafe extern "thiscall" fn post_loading(audio: usize) {
     unsafe {
         let original: unsafe extern "thiscall" fn(usize) = transmute(POST_LOADING);
@@ -178,11 +198,17 @@ unsafe extern "thiscall" fn post_loading(audio: usize) {
         if INSTALLED {
             portable_once(false);
         }
+        // start_tune already consumed COLD. Only the first load may own this pause.
+        let first_load = !LOADING_FINISHED;
+        LOADING_FINISHED = true;
         COLD = false;
         // A launcher can load samp.dll after before_startup.
         SAMP = SAMP || game::samp_loaded();
         if SAMP {
             fade::install_samp();
+            if first_load {
+                resume_samp_startup();
+            }
         }
     }
 }
