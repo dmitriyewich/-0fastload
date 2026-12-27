@@ -53,6 +53,11 @@ unsafe extern "C" fn before_startup() -> i32 {
         let ready = INSTALLED && portable_ready();
         let native = ready && target(SET_DIR, CALL) == Some(GET_USER_FILES);
         let original: unsafe extern "C" fn() -> i32 = transmute(SET_DIR);
+        let native_cache = INSTALLED
+            && !SAMP
+            && target(SET_DIR, CALL) == Some(GET_USER_FILES)
+            && matches_code(SET_DIR + 5, &[0xba, 0x60, 0x1a, 0xb7, 0])
+            && game::native_user_files();
         let result = original();
         if !INSTALLED {
             return result;
@@ -64,6 +69,9 @@ unsafe extern "C" fn before_startup() -> i32 {
             COLD = target(POST_SITE, CALL) == Some(post_loading as *const () as usize);
             SAMP = SAMP || game::samp_loaded();
             if !SAMP {
+                if native_cache && game::native_cache_matches_dir() {
+                    sp::mark_native_path_ready();
+                }
                 // Leave SA:MP's state transition to the client.
                 let state = AtomicU32::from_ptr(STATE as *mut u32);
                 let _ = state.compare_exchange(0, 5, SeqCst, SeqCst);
@@ -177,6 +185,9 @@ unsafe fn resume_samp_startup() {
     const END_USER_PAUSE: usize = 0x561b00;
     unsafe {
         if read::<u32>(STATE) == 9
+            && win::memory(game::MENU_ACTIVE, 1, win::READ)
+            && win::memory(game::MENU_PAGE, 1, win::READ)
+            && win::memory(game::USER_PAUSE, 1, win::WRITE)
             && read::<u8>(game::MENU_ACTIVE) == 0
             && read::<u8>(game::MENU_PAGE) == 42
             && read::<u8>(game::USER_PAUSE) == 1
@@ -195,9 +206,10 @@ unsafe extern "thiscall" fn post_loading(audio: usize) {
     unsafe {
         let original: unsafe extern "thiscall" fn(usize) = transmute(POST_LOADING);
         original(audio);
-        if INSTALLED {
-            portable_once(false);
+        if !INSTALLED {
+            return;
         }
+        portable_once(false);
         // start_tune already consumed COLD. Only the first load may own this pause.
         let first_load = !LOADING_FINISHED;
         LOADING_FINISHED = true;

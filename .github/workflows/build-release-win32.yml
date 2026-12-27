@@ -2,7 +2,7 @@ name: Build Release Win32
 
 on:
   push:
-    branches: [main]
+    branches: [main, "dot/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -35,8 +35,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked
 
-      - name: Build !0fastload.asi
-        run: .\build.ps1
+      - name: Build debug and release Win32
+        run: |
+          .\build.ps1 Debug
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\build.ps1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

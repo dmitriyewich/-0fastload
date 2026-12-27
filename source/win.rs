@@ -69,21 +69,40 @@ pub(crate) const CODE: u32 = 0x20 | RWX | 0x80;
 pub(crate) const READ: u32 = CODE | 2 | 4 | 8;
 pub(crate) const WRITE: u32 = 4 | 8 | RWX | 0x80;
 
-pub(crate) fn image_memory(address: usize, len: usize, access: u32, owner: usize) -> bool {
+fn query(address: usize) -> Option<MemoryInfo> {
     let mut info = MaybeUninit::uninit();
     let size = size_of::<MemoryInfo>();
     if unsafe { VirtualQuery(address, info.as_mut_ptr(), size) } != size {
-        return false;
+        return None;
     }
-    let info = unsafe { info.assume_init() };
+    Some(unsafe { info.assume_init() })
+}
+
+fn accessible_bytes(info: &MemoryInfo, address: usize, access: u32) -> usize {
     let offset = address.wrapping_sub(info.base);
-    info.state == 0x1000 // MEM_COMMIT
-        && info.kind == 0x1000000 // MEM_IMAGE
-        && info.allocation == owner
+    if info.state == 0x1000 // MEM_COMMIT
         && info.protect & 0x100 == 0 // !PAGE_GUARD
         && info.protect & access != 0
         && offset < info.size
-        && len <= info.size - offset
+    {
+        info.size - offset
+    } else {
+        0
+    }
+}
+
+// Native path getters can return a mod-owned buffer rather than game memory.
+pub(crate) fn readable_bytes(address: usize) -> usize {
+    query(address).map_or(0, |info| accessible_bytes(&info, address, READ))
+}
+
+pub(crate) fn image_memory(address: usize, len: usize, access: u32, owner: usize) -> bool {
+    query(address).is_some_and(|info| {
+        info.kind == 0x1000000 // MEM_IMAGE
+            && info.allocation == owner
+            && len != 0
+            && len <= accessible_bytes(&info, address, access)
+    })
 }
 
 pub(crate) fn memory(address: usize, len: usize, access: u32) -> bool {

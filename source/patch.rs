@@ -138,9 +138,13 @@ pub(crate) unsafe fn apply(patches: &[Patch]) -> bool {
     }
     let mut pages = [Page::default(); MAX_PATCHES];
     let mut count = 0;
-    for patch in patches {
+    for (index, patch) in patches.iter().enumerate() {
         let page = patch.page();
-        if !patch.valid() {
+        if patches[..index]
+            .iter()
+            .any(|other| other.site.abs_diff(patch.site) < 5)
+            || !patch.valid()
+        {
             return false;
         }
         let Some(entry) = pages

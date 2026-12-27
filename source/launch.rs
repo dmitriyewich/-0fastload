@@ -32,6 +32,10 @@ fn is_host(value: &[u8], attached: bool) -> bool {
         return false;
     }
 
+    let bracketed = value.first() == Some(&b'[');
+    if bracketed != (value.last() == Some(&b']')) {
+        return false;
+    }
     let mut name = false;
     let mut dotted = false;
     let mut colons = 0;
@@ -47,7 +51,18 @@ fn is_host(value: &[u8], attached: bool) -> bool {
         }
     }
     // A bare attached name could be another switch such as -help.
-    colons >= 2 || (name && (!attached || dotted || is_localhost(value)))
+    if colons != 0 || bracketed {
+        // Reject malformed bracket/colon forms without restricting named hosts.
+        let address = if bracketed {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        return colons >= 2
+            && (address.iter().any(|&ch| ch != b':') || address.len() == 2)
+            && !address.windows(3).any(|w| w.iter().all(|&ch| ch == b':'));
+    }
+    name && (!attached || dotted || is_localhost(value))
 }
 
 fn accepts(flag: u8, value: &[u8], attached: bool) -> bool {
@@ -169,6 +184,9 @@ mod tests {
             "-hHOST.net",
             "/hLoCaLhOsT",
             "-h [::1]",
+            "-h ::",
+            "-h [::]",
+            "-h 2001:db8::1",
             "-h сервер",
         ] {
             assert!(detects(&format!("game {arg}")), "{arg}");
@@ -183,6 +201,11 @@ mod tests {
             "-hlocalhost2",
             "-h ...",
             "-h []",
+            "-h [::1",
+            "-h ::1]",
+            "-h ::::",
+            "-h server:123",
+            "-h [server]",
         ] {
             assert!(!detects(&format!("game {arg}")), "{arg}");
         }

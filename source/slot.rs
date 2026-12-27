@@ -127,37 +127,57 @@ pub(crate) struct SlotPath {
 }
 
 impl SlotPath {
-    /// The getter must supply readable bytes through NUL or byte MAX_PREFIX (inclusive).
+    /// The getter must supply a readable NUL-terminated ANSI path. Query each
+    /// region before reading it; a mod may return an invalid or short buffer.
     pub(crate) unsafe fn new(base: *const u8) -> Option<Self> {
         if base.is_null() {
             return None;
         }
-        let mut prefix = 0;
-        while prefix < MAX_PREFIX && unsafe { *base.add(prefix) } != 0 {
-            prefix += 1;
+        let mut bytes = [0; MAX_PREFIX + 1];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let address = (base as usize).checked_add(offset)?;
+            let chunk = win::readable_bytes(address).min(bytes.len() - offset);
+            if chunk == 0 {
+                return None;
+            }
+            for i in offset..offset + chunk {
+                let byte = unsafe { core::ptr::read_volatile((base as usize + i) as *const u8) };
+                if byte == 0 {
+                    return Self::from_prefix(&bytes[..i]);
+                }
+                bytes[i] = byte;
+            }
+            offset += chunk;
         }
-        if prefix == 0 || unsafe { *base.add(prefix) } != 0 {
+        None
+    }
+
+    fn from_prefix(base: &[u8]) -> Option<Self> {
+        let prefix = base.len();
+        if prefix == 0 || prefix > MAX_PREFIX {
             return None;
         }
-        // The nonempty prefix leaves room for FILE_NAME, including the final NUL.
         let mut result = Self {
             path: [0; MAX_PATH],
             prefix,
         };
-        unsafe {
-            let path = result.path.as_mut_ptr();
-            base.copy_to_nonoverlapping(path, prefix);
-            if !matches!(*path.add(prefix - 1), b'/' | b'\\') {
-                if prefix == MAX_PREFIX {
-                    return None;
-                }
-                *path.add(prefix) = b'\\';
-                result.prefix += 1;
+        result.path[..prefix].copy_from_slice(base);
+        if !matches!(base[prefix - 1], b'/' | b'\\') {
+            if prefix == MAX_PREFIX {
+                return None;
             }
-            path.add(result.prefix)
-                .copy_from_nonoverlapping(FILE_NAME.as_ptr(), FILE_NAME.len());
+            result.path[prefix] = b'\\';
+            result.prefix += 1;
         }
+        result.path[result.prefix..result.prefix + FILE_NAME.len()].copy_from_slice(FILE_NAME);
         Some(result)
+    }
+
+    pub(crate) fn is_absolute(&self) -> bool {
+        let path = &self.path[..self.prefix];
+        matches!(path, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+            || matches!(path, [b'\\', b'\\', rest @ ..] if !rest.is_empty())
     }
 
     pub(crate) fn read(&self) -> Option<u8> {
@@ -180,6 +200,10 @@ impl SlotPath {
     }
 
     pub(crate) fn write(&self, slot: u8) {
+        // Re-selecting the same slot needs no temporary file or forced disk sync.
+        if !valid(slot.into()) || self.read() == Some(slot) {
+            return;
+        }
         let mut temporary = self.path;
         let process = hex(unsafe { GetCurrentProcessId() });
         for _ in 0..3 {
@@ -271,6 +295,71 @@ mod tests {
             let path = unsafe { SlotPath::new(base.as_ptr()) }.unwrap();
             assert_eq!(path.prefix, MAX_PREFIX);
             assert_eq!(&path.path[MAX_PREFIX..], FILE_NAME);
+        }
+    }
+
+    #[test]
+    fn inaccessible_path_boundary() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(address: usize, size: usize, kind: u32, protect: u32) -> usize;
+            fn VirtualFree(address: usize, size: usize, kind: u32) -> i32;
+        }
+        unsafe {
+            let allocation = VirtualAlloc(0, win::PAGE * 2, 0x3000, 4);
+            assert_ne!(allocation, 0);
+            let mut old = 0;
+            assert!(win::protect(allocation + win::PAGE, 1, &mut old)); // PAGE_NOACCESS
+            let last = (allocation + win::PAGE - 2) as *mut u8;
+            last.write(b'x');
+            last.add(1).write(0);
+            assert!(SlotPath::new(last).is_some());
+            last.add(1).write(b'y');
+            assert!(SlotPath::new(last).is_none());
+            assert!(SlotPath::new(last.add(2)).is_none());
+            assert_ne!(VirtualFree(allocation, 0, 0x8000), 0);
+        }
+    }
+
+    #[test]
+    fn marker_roundtrip_and_same_slot() {
+        let directory = std::path::PathBuf::from(format!(
+            "fastload-test-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let base = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+        let marker = directory.join("!0fastload_lastslot.bin");
+        unsafe { initialize(false) };
+        let path = unsafe { SlotPath::new(base.as_ptr().cast()) }.unwrap();
+        assert_eq!(path.read(), None);
+        path.write(5);
+        assert_eq!(path.read(), Some(5));
+        let modified = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        path.write(5);
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().modified().unwrap(),
+            modified
+        );
+        path.write(8);
+        assert_eq!(path.read(), Some(5));
+        path.write(2);
+        assert_eq!(std::fs::read(&marker).unwrap(), [2]);
+        std::fs::write(&marker, [2, 0]).unwrap();
+        assert_eq!(path.read(), None);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn absolute_path_detection() {
+        for base in [b"C:\\profiles".as_slice(), b"d:/foo", b"\\\\server\\share"] {
+            assert!(SlotPath::from_prefix(base).unwrap().is_absolute());
+        }
+        for base in [b"data".as_slice(), b"C:data", b"\\data", b"."] {
+            assert!(!SlotPath::from_prefix(base).unwrap().is_absolute());
         }
     }
 

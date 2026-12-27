@@ -51,6 +51,11 @@ static mut SAMP_DETECTED: bool = false;
 static mut TICKS: u8 = 0;
 static mut HIDDEN_LEFT: u8 = 0;
 static mut ATTEMPT: Option<Attempt> = None;
+static mut NATIVE_PATH_READY: bool = false;
+
+pub(crate) unsafe fn mark_native_path_ready() {
+    unsafe { NATIVE_PATH_READY = true };
+}
 
 pub(crate) unsafe fn is_samp_now() -> bool {
     unsafe {
@@ -59,10 +64,19 @@ pub(crate) unsafe fn is_samp_now() -> bool {
     }
 }
 
-unsafe fn current_path() -> Option<SlotPath> {
+unsafe fn current_path(startup: bool) -> Option<SlotPath> {
     unsafe {
         if is_samp_now() {
             return None;
+        }
+        if startup && NATIVE_PATH_READY {
+            NATIVE_PATH_READY = false;
+            if game::native_user_files()
+                && let Some(path) = SlotPath::new(game::USER_FILES_CACHE as *const u8)
+                && path.is_absolute()
+            {
+                return Some(path);
+            }
         }
         let base = game::user_files();
         if is_samp_now() {
@@ -91,7 +105,7 @@ impl Attempt {
             if !can_load() {
                 return None;
             }
-            let slot = current_path()?.read()?;
+            let slot = current_path(true)?.read()?;
             if is_samp_now() || !can_load() {
                 return None;
             }
@@ -115,21 +129,22 @@ impl Attempt {
 
     unsafe fn restore(&self) {
         unsafe {
-            if read::<u8>(PAGE) == LOAD_PAGE {
-                write(PAGE, self.previous_page);
+            let owns_request = read::<u8>(PAGE) == LOAD_PAGE && read::<u8>(SLOT) == self.slot;
+            if !owns_request {
+                return;
             }
-            if read::<u8>(SLOT) == self.slot {
-                write(SLOT, self.previous_slot);
+            write(PAGE, self.previous_page);
+            write(SLOT, self.previous_slot);
+            if read::<u8>(REQUEST) == 1 {
+                write(REQUEST, 0u8);
             }
-            // Only page 13 owns the request flag. Its validator consumes it.
-            write(REQUEST, 0u8);
             if read::<u8>(MISSION_PACK) == 0 {
                 write(MISSION_PACK, self.mission_pack);
             }
             if read::<u8>(USER_PAUSE) == 0 {
                 write(USER_PAUSE, self.user_pause);
             }
-            if self.result == LoadResult::Rejected {
+            if self.result == LoadResult::Rejected && read::<u32>(SAVE_STATUS) == 7 {
                 write(SAVE_STATUS, self.save_status);
             }
         }
@@ -177,7 +192,7 @@ unsafe extern "C" fn check_slot(slot: i32) -> u8 {
         if accepted != 0
             && { ATTEMPT }.is_none()
             && slot::valid(slot)
-            && let Some(path) = current_path()
+            && let Some(path) = current_path(false)
         {
             path.write(slot as u8);
         }
@@ -190,6 +205,11 @@ unsafe extern "thiscall" fn load_error(menu: usize, page: i32, title: usize, tex
         if let Some(mut attempt) = ATTEMPT
             && attempt.result == LoadResult::Rejected
             && menu == MENU
+            && page == 20
+            && title == 0x8653f8
+            && text == 0x865400
+            && read::<u8>(PAGE) == LOAD_PAGE
+            && read::<u8>(SLOT) == attempt.slot
         {
             attempt.restore();
             attempt.result = LoadResult::Restored;

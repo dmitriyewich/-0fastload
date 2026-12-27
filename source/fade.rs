@@ -20,16 +20,35 @@ const WAIT_COMMAND: &[u8] = &[1, 0, 5, 0xf4, 1];
 const FADE: usize = WAIT + WAIT_COMMAND.len();
 const FADE_SEQUENCE: &[u8] = &[0x6a, 1, 5, 0xe8, 3, 4, 1, 2, 0, 1, 0xa2, 0xc6, 0, 0];
 static mut PENDING: bool = false;
+static mut WAIT_SHORTENED: bool = false;
+static mut SAMP_INSTALLED: bool = false;
+
+unsafe fn restore_wait() {
+    unsafe {
+        if WAIT_SHORTENED
+            && memory(WAIT, WAIT_COMMAND.len() + FADE_SEQUENCE.len(), READ)
+            && equal(WAIT, &[1, 0, 5, 0, 0])
+            && equal(FADE, FADE_SEQUENCE)
+            && memory(WAIT + 3, 2, WRITE)
+        {
+            core::ptr::write_unaligned((WAIT + 3) as *mut u16, 500);
+        }
+        WAIT_SHORTENED = false;
+    }
+}
 
 unsafe extern "fastcall" fn script_fade(camera: usize, next: usize, seconds: f32, direction: i16) {
     unsafe {
         let original: CameraFade = transmute(CAMERA_FADE);
         original(camera, seconds, direction);
-        if !PENDING || next != FADE + 7 || seconds != 1.0 || direction != 1 {
+        if !PENDING || camera != CAMERA || next != FADE + 7 || seconds != 1.0 || direction != 1 {
             return;
         }
         PENDING = false;
-        if read::<f32>(DURATION) == seconds
+        restore_wait();
+        if camera_ready()
+            && memory(FADE, FADE_SEQUENCE.len(), READ)
+            && read::<f32>(DURATION) == seconds
             && read::<u16>(DIRECTION) == 1
             && equal(FADE, FADE_SEQUENCE)
         {
@@ -48,7 +67,8 @@ unsafe extern "thiscall" fn script_fade_with_opcode(_: usize, _: f32, _: i16) {
 pub(crate) unsafe fn install_samp() {
     let camera_operand = &[0xb9, 0x28, 0xf0, 0xb6, 0x00, 0xd9, 0x1c, 0x24];
     unsafe {
-        if !memory(WAIT, WAIT_COMMAND.len() + FADE_SEQUENCE.len(), READ)
+        if SAMP_INSTALLED
+            || !memory(WAIT, WAIT_COMMAND.len() + FADE_SEQUENCE.len(), READ)
             || !equal(WAIT, WAIT_COMMAND)
             || !equal(FADE, FADE_SEQUENCE)
             || !matches_code(0x47c7e3, camera_operand)
@@ -61,10 +81,16 @@ pub(crate) unsafe fn install_samp() {
         {
             return;
         }
+        SAMP_INSTALLED = true;
         PENDING = true;
         // Arizona needs the original delay while streaming the login scene.
-        if crate::win::module!("arizona.asi") == 0 && memory(WAIT + 3, 2, WRITE) {
+        if crate::win::module!("arizona.asi") == 0
+            && memory(WAIT, WAIT_COMMAND.len(), READ)
+            && equal(WAIT, WAIT_COMMAND)
+            && memory(WAIT + 3, 2, WRITE)
+        {
             core::ptr::write_unaligned((WAIT + 3) as *mut u16, 0);
+            WAIT_SHORTENED = true;
         }
     }
 }

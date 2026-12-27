@@ -11,7 +11,41 @@ pub(crate) const USER_PAUSE: usize = 0xb7cb49;
 pub(crate) const STATE: usize = 0xc8d4c0;
 pub(crate) const SCREEN_ACTIVE: usize = 0xbab318;
 pub(crate) const GET_USER_FILES: usize = 0x744fb0;
+pub(crate) const USER_FILES_CACHE: usize = 0xc92368;
+const USER_FILES_RETURN: &[u8] = &[0xb8, 0x68, 0x23, 0xc9, 0, 0x83, 0xc4, 0x0c, 0xc3];
+
+// The stock getter populates USER_FILES_CACHE on every invocation, doing
+// registry and filesystem work even when the path is already known.
+pub(crate) fn native_user_files() -> bool {
+    win::module!("portablegta.asi") == 0
+        && matches_code(
+            GET_USER_FILES,
+            &[0x83, 0xec, 0x0c, 0x8d, 0x44, 0x24, 0, 0x50],
+        )
+        && [0x74515c, 0x74516c, 0x745198]
+            .iter()
+            .all(|&address| matches_code(address, USER_FILES_RETURN))
+        && memory(USER_FILES_CACHE, 256, READ)
+}
 const WINDOW: usize = 0xc8cf88;
+
+// SET_DIR copies the getter's returned path here before changing directory.
+pub(crate) fn native_cache_matches_dir() -> bool {
+    const CURRENT_DIR: usize = 0xb71a60;
+    if !memory(CURRENT_DIR, 256, READ) || !memory(USER_FILES_CACHE, 256, READ) {
+        return false;
+    }
+    for i in 0..256 {
+        let byte = unsafe { read::<u8>(CURRENT_DIR + i) };
+        if byte != unsafe { read::<u8>(USER_FILES_CACHE + i) } {
+            return false;
+        }
+        if byte == 0 {
+            return i != 0;
+        }
+    }
+    false
+}
 
 pub(crate) unsafe fn read<T: Copy>(address: usize) -> T {
     unsafe { ptr::read_volatile(address as *const T) }
