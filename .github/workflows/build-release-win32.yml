@@ -37,6 +37,8 @@ jobs:
 
       - name: Check audit tools
         run: |
+          python -m py_compile tools/check_gta.py tools/emulate_startup.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check_gta.py --help
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           [void][scriptblock]::Create((Get-Content tools/measure-startup.ps1 -Raw))
